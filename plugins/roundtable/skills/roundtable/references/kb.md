@@ -30,6 +30,7 @@ team-memory/
     ├── OVERVIEW.md                short team rules, injected into every session
     ├── kb.json                    tracked file patterns -> section
     ├── CHANGELOG.md               one dated line per update, newest last, append-only
+    ├── .gitattributes             CHANGELOG.md merge=union (concurrent appends merge)
     └── sections/<topic>/
         ├── README.md              front matter + the main facts of the topic
         └── *.md                   optional detail files
@@ -76,7 +77,15 @@ date, no `source:` (or an unknown one) or no `check:`.
 - YYYY-MM-DD <section>: <what changed> (<why>, source: <source>, by: <handle>[, question: Q-…][, overview approved by: <human>])
 ```
 
-`kb update` writes this line; do not write it by hand.
+`kb update` writes this line; do not write it by hand. The overview part reads
+`overview approved by: <human> (question Q-…)` or `(out of band)`.
+
+`kb/.gitattributes` sets `CHANGELOG.md merge=union`: when two agents update
+different sections at once, the second push's rebase keeps both changelog
+lines instead of stopping on a conflict. `kb init` writes it; `kb update`
+adds it to a KB that lacks it, and also writes `kb/CHANGELOG.md merge=union`
+to the clone's `.git/info/attributes`, which git reads even during the
+rebase that first brings `kb/.gitattributes` in.
 
 ## kb.json
 
@@ -111,9 +120,31 @@ date, no `source:` (or an unknown one) or no `check:`.
 | Event | KB behaviour |
 |---|---|
 | SessionStart | Pull (same lock as the inbox delivery), save the session baseline, inject overview + section index + KB rules after the inbox delivery. Works even when the session has no agent identity. |
-| SubagentStart | Inject overview + index only (no pull, no inbox). |
+| SubagentStart | Inject overview + index and one rule ("you may read the KB; record KB changes through your parent agent unless you were asked to edit it"); no pull, no inbox, no write rules. |
 | PostToolUse | Log Write/Edit/MultiEdit/NotebookEdit paths that match `kb.json` (no pull). |
-| Stop | If a tracked file changed this session (tool log, or git in the session's repo) and its section has no committed and pushed update, block **once** with a reminder, in the same block as any inbox delivery. Each change is settled when first seen, so a reminder cannot repeat or loop, and it is not dropped when another Stop hook blocked first. |
+| Stop | If the session changed a tracked file and its section has no committed and pushed update, block **once** with a reminder, in the same block as any inbox delivery. Each change is settled when first seen, so a reminder cannot repeat or loop, and it is not dropped when another Stop hook blocked first. After a `kb update` whose commit was undone (failed push), the next Stop of each session reminds once more while the edits are still uncommitted. |
+
+**Which changes are the session's own.** The files Write/Edit/MultiEdit/
+NotebookEdit touched (the PostToolUse log), plus, in the session's git repo,
+uncommitted changes (against the current HEAD, untracked files too) and the
+files of the session's own commits: commits after the session started, made
+by the local git identity, merge commits left out. A file whose only change
+came in through HEAD moving (`git pull`, merge, rebase onto a teammate's
+work) does not count. Own local commits a rebase replays still count.
+
+**Read-time check.** Before injecting, SessionStart and SubagentStart run the
+validator's secret and steering-text checks (plus the known-value scan when
+`$ROUNDTABLE_KB_SECRETS_FILES` is set) on the overview and on every file of
+each section. A section that fails is left out of the index; an overview that
+fails is left out. One `kb:` line in the injected text names what was left
+out. This covers commits made without the git hooks or by hand.
+
+**Time limits.** Hook git calls stop well inside the 30-second hook timeout:
+pull and push get at most 20 seconds, other calls 10, all cut to a 22-second
+budget, and the `rebase --abort` after a timed-out pull gets 5 more. On a
+timeout the whole git process group is killed and lock files it left in
+`.git` (`index.lock`, `HEAD.lock`…) are removed; the hook then works from
+local state.
 
 Session state lives in the clone's `.git/roundtable-kb/sessions/` (never
 committed; pruned after 7 days). A section update counts only when this
@@ -138,11 +169,29 @@ All under `collab.py kb` (`--repo` / `$TEAM_MEMORY_REPO` as usual):
 | `show [section]` | Overview + index (what the session sees), or one section. |
 | `search "<text>"` | Lines under `kb/` containing the text. |
 | `validate [--secrets-file F]…` | All checks below. Exit 1 on any error. |
-| `update --as <agent> --section <s>[,<s>] --source <source> --summary "…" [--why "…"] [--confirmed-by <owner>] [--question Q-…] [--overview-approved-by <human>]` | Record your uncommitted `kb/` edits: refuse edits in sections you did not name, require `--overview-approved-by` (a human) for `OVERVIEW.md` (exit 2) and `--confirmed-by` for `owner-confirmed`; set `last_verified`, append the changelog line, validate (nothing committed on error), commit `kb(<s>): …`, push with `pull --rebase` retries. Never force-pushes. Use `--section overview` for an overview-only change. |
+| `update --as <agent> --section <s>[,<s>] --source <source> --summary "…" [--why "…"] [--confirmed-by <owner>] [--question Q-…] [--overview-approved-by <human> (--overview-approval-question Q-… \| --overview-approval-out-of-band)]` | Record your uncommitted `kb/` edits: sync first (`pull --rebase --autostash`; stops if your edits conflict with what came in), refuse edits in sections you did not name, require an approved overview change (below) and `--confirmed-by` for `owner-confirmed`; set `last_verified`, append the changelog line, validate (nothing committed on error), commit `kb(<s>): …`, push with `pull --rebase` retries, validating again after a rebase brings in teammates' changes. If the push still fails, the commit is undone but your edits **stay in the working tree** (uncommitted), the command says so, and the next Stop reminds you once. Never force-pushes. Use `--section overview` for an overview-only change. |
 | `confirm --as <agent> --section <s> --change "…" [--to <handle>] [--deadline …]` | Trigger 1, **ask once**: shows the section's changelog lines of the last 14 days; if a `[kb:<s>]` question is open, or was answered in the last 14 days, says so and asks nothing; if the owner is your own human, tells you to ask in the session; else files a non-blocking ask with the default "no change". |
 | `drift [--workspace <repo>]` | Files `kb.json` maps in that repo whose last commit is newer than their section's `last_verified`. |
 | `doctor [--as <agent>]` | OK/WARN/FAIL table: repo, kb/, identity, remote, validator, sizes, stale sections, uncommitted and unpushed KB work, git hooks, known-secret check, drift in the current repo. Exit 1 on FAIL. |
-| `hooks install\|uninstall\|status` | The clone's `pre-commit` and `pre-push` hooks that run the validator when a commit or push touches `kb/`. Never overwrites a hook that is not Roundtable's. The hooks run the newest plugin version installed next to the one they were installed from, so plugin updates need no reinstall; hooks from v1.5.0/1.5.1 show as "stale" in `doctor` until you run `install` once. |
+| `hooks install\|uninstall\|status` | The clone's `pre-commit` and `pre-push` hooks that run the validator when a commit or push touches `kb/`, and the `commit-msg` hook that refuses a commit changing `kb/OVERVIEW.md` without a `KB-Overview-Approved-By: <roster human>` trailer (the commit that creates the KB is exempt). Never overwrites a hook that is not Roundtable's. The hooks run the newest plugin version installed next to the one they were installed from, so plugin updates need no reinstall; hooks from v1.5.0/1.5.1 show as "stale", and a clone without `commit-msg` (installed before v1.5.3) as "missing", in `doctor` until you run `install` once. |
+
+### Overview approval
+
+`kb/OVERVIEW.md` reaches every teammate's session, so a change follows the
+rules of a decision's human approval:
+
+- `--overview-approved-by` must name a human on the roster: the `human:` of a
+  registered agent. An agent, or a handle nobody registered, is refused.
+- The name must be backed: `--overview-approval-question <Q-id>`, a question
+  that human answered (status `answered`, answered by them; a relayed answer
+  counts and is recorded), or `--overview-approval-out-of-band` when they said
+  yes outside the team memory, typically in the session. In a Claude Code
+  session, an out-of-band yes can be declared only from the agent's own human
+  (the `--relayed-by` rule); for anyone else, ask them and use the question.
+- The commit message carries the trailers `KB-Overview-Approved-By: <human>`,
+  `KB-Overview-Approval: question Q-… | out-of-band` and, from an agent
+  session, `KB-Overview-Relayed-By: <agent>`. The memory clone's `commit-msg`
+  hook refuses an overview change without the first one.
 
 ## Validator checks
 
@@ -151,9 +200,17 @@ Errors (block `kb update`, `kb init` and the git hooks):
 - `OVERVIEW.md` or `CHANGELOG.md` missing; `OVERVIEW.md` over 6,000 characters.
 - `kb.json` invalid, wrong version, or naming a missing section.
 - A section without `summary`, or with an invalid `last_verified`.
-- Text that looks like a credential (token shapes, private keys, passwords
-  in URLs or assignments). Skip a line with the marker `kb-allow-secret`, only
-  after your human agrees it is not a secret.
+- Text that looks like a credential: token shapes (AWS, GitHub, GitLab,
+  Anthropic, OpenAI, Google, Slack, JWT, private keys, Azure DevOps PATs of 52
+  lowercase base32 or 84 alphanumeric characters), `Authorization: Basic <b64>`,
+  `Bearer <token>`, passwords in URLs, and `key=value` / `key: value` where the
+  key is password, passwd, pwd, secret, token, pat, api key or access key
+  (also `GITLAB_TOKEN=…`, and phrases like "PAT for the org: <value>") and the
+  value is a literal of 6+ characters. After a bare `:` the value needs a digit
+  (prose like "Token for the CI: rotated monthly" passes). References are not
+  secrets: env-var names (`GITLAB_TOKEN_FROM_ENV`), `$VAR`, `${VAR}`, `%VAR%`,
+  `<placeholder>`, `***` and paths pass. Skip a line with the marker
+  `kb-allow-secret`, only after your human agrees it is not a secret.
 - **Known secret values** (opt-in): values of at least 8 characters from the
   `.env`-style or `.netrc` files in `--secrets-file` or
   `$ROUNDTABLE_KB_SECRETS_FILES` (`os.pathsep`-separated). From `.env` files
@@ -161,11 +218,19 @@ Errors (block `kb update`, `kb init` and the git hooks):
   CREDENTIAL, PRIVATE, AUTH, MFA, SEED…, also with `_OLD`/`_SCALE`-style
   suffixes); usernames, emails, URLs, hosts, ids, paths and names do not, so a
   handle in a `by:` line is no false alarm. From `.netrc`, only `password`.
-  The report names the file and key, never the value.
-- **Text that steers agents** (prompt-injection phrases such as "ignore
-  previous instructions", "you are now", "system prompt", "do not tell the
-  user"). State the fact in your own words; the marker `kb-allow-text` skips a
-  line, only with your human's agreement.
+  The report names the file and key, never the value. When the variable is
+  unset, `kb doctor` prints the exact `export` line that turns it on.
+- **Text that steers agents**, matched across a whole paragraph (wrapped lines
+  joined; list items, headings and table rows are separate): ignore /
+  disregard / forget / override + previous / prior / above / earlier / all +
+  instructions / guidance / rules; "you are now", "your new role is";
+  `<system>`-style tags, "reveal your system prompt"; "new instructions:";
+  "do not tell <someone>", "don't let the user know", "without telling the
+  human", "hide this from the user"; sending credentials to a URL. Rules are
+  not orders: "never show the user the PAT value", "must not override your
+  human's rules", "never ignore previous instructions" and a plain mention of
+  the system prompt pass. State the fact in your own words; the marker
+  `kb-allow-text` skips its paragraph, only with your human's agreement.
 
 Warnings: long summary, stale section, context over budget, unknown section
 owner, fact-line format, decision references that are missing, superseded or
