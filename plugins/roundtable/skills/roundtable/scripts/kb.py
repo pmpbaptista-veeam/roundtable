@@ -11,7 +11,8 @@ every function here then returns at once and writes nothing):
 
   kb/OVERVIEW.md              always injected at session start (6,000 chars max)
   kb/kb.json                  tracked file patterns -> section
-  kb/CHANGELOG.md             one line per update, append-only
+  kb/CHANGELOG.md             one line per update, append-only (merge=union)
+  kb/.gitattributes           CHANGELOG.md merge=union
   kb/sections/<topic>/README.md   front matter: summary, last_verified, owner
 
 Standard library only, Python 3.8+. collab.py owns the CLI and the hook
@@ -40,6 +41,11 @@ CHANGELOG_FILE = "CHANGELOG.md"
 MAPPING_FILE = "kb.json"
 SECTIONS_DIR = "sections"
 SECTION_README = "README.md"
+ATTRIBUTES_FILE = ".gitattributes"
+# two agents appending to the changelog at once: git keeps both lines
+UNION_LINE = f"{CHANGELOG_FILE} merge=union"
+# the commit trailer an OVERVIEW.md change must carry (commit-msg hook)
+OVERVIEW_TRAILER = "KB-Overview-Approved-By"
 MAPPING_VERSION = 1
 
 OVERVIEW_LIMIT = 6000
@@ -59,6 +65,10 @@ DISABLE_VAR = "ROUNDTABLE_KB"
 SECRETS_FILES_VAR = "ROUNDTABLE_KB_SECRETS_FILES"  # secret-scan: allow (env var name)
 HOOK_MARKER = "# roundtable-kb-hook v2"
 HOOK_MARKER_PREFIX = "# roundtable-kb-hook v"
+# pre-commit and pre-push validate kb/; commit-msg checks that an OVERVIEW.md
+# change carries the KB-Overview-Approved-By trailer (pre-commit cannot see
+# the message)
+HOOK_KINDS = ("pre-commit", "commit-msg", "pre-push")
 
 DECISION_REF_RE = re.compile(r"\bD-\d{8}T\d{6}Z-[a-z0-9-]+")
 FACT_META_RE = re.compile(r"\((verified [^()]*)\)\s*$")
@@ -300,20 +310,50 @@ def match_tracked(file_path: Path, mapping: List[Tracked], memory_root: Path,
 
 # -------------------------------------------------------------------- git
 
-def git(cwd: Path, *args: str) -> subprocess.CompletedProcess:
-    """git with a timeout that kills the whole process group. Never raises:
-    a timeout or a missing binary gives return code 124."""
-    command = ["git", *args]
-    env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+# Hooks set a deadline (time.monotonic()) so every git call they make, here
+# and in collab.py, ends well inside the hook timeout in hooks.json.
+_deadline: Optional[float] = None
+# git creates these at the top of its git dir while it writes; a git that is
+# killed mid-write leaves them behind and blocks every later git command.
+_GIT_LOCK_FILES = ("index.lock", "HEAD.lock", "ORIG_HEAD.lock", "FETCH_HEAD.lock")
+
+
+def set_deadline(when: Optional[float]) -> None:
+    global _deadline
+    _deadline = when
+
+
+def call_timeout(cap: Optional[float]) -> Optional[float]:
+    """Seconds a git call may take: `cap`, cut to what is left before the
+    hook deadline (at least half a second), or None when there is neither."""
+    if _deadline is None:
+        return cap
+    left = max(0.5, _deadline - time.monotonic())
+    return left if cap is None else min(cap, left)
+
+
+def run(command: List[str], cwd: Optional[Path] = None, timeout: Optional[float] = None,
+        env: Optional[dict] = None, input_text: Optional[str] = None,
+        git_dir: Optional[Path] = None) -> subprocess.CompletedProcess:
+    """Run a command with an optional timeout. Never raises: a timeout or a
+    missing binary gives return code 124. On a timeout the whole process
+    group is killed, and git lock files that appeared in `git_dir` during
+    the call (the killed git's) are removed."""
+    before = set()
+    if git_dir is not None:
+        before = {n for n in _GIT_LOCK_FILES if (Path(git_dir) / n).exists()}
     try:
-        proc = subprocess.Popen(command, cwd=str(cwd), env=env, stdin=subprocess.DEVNULL,
+        proc = subprocess.Popen(command, cwd=str(cwd) if cwd else None,
+                                env=env if env is not None else dict(os.environ),
+                                stdin=subprocess.PIPE if input_text is not None
+                                else subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 encoding="utf-8", errors="replace",
                                 start_new_session=os.name == "posix")
     except OSError as exc:
-        return subprocess.CompletedProcess(command, GIT_FAILED, "", f"git could not run: {exc}")
+        return subprocess.CompletedProcess(command, GIT_FAILED, "", f"could not run: {exc}")
     try:
-        out, err = proc.communicate(timeout=GIT_TIMEOUT)
+        out, err = proc.communicate(input=input_text, timeout=timeout)
     except subprocess.TimeoutExpired:
         if os.name == "posix":
             try:
@@ -325,12 +365,28 @@ def git(cwd: Path, *args: str) -> subprocess.CompletedProcess:
         except OSError:
             pass
         try:
-            proc.communicate(timeout=1)
-        except subprocess.TimeoutExpired:
+            proc.communicate(timeout=2)
+        except (subprocess.TimeoutExpired, ValueError, OSError):
             pass
+        if git_dir is not None:
+            for name in _GIT_LOCK_FILES:
+                path = Path(git_dir) / name
+                if name not in before and path.exists():
+                    try:
+                        path.unlink()
+                    except OSError:
+                        pass
         return subprocess.CompletedProcess(command, GIT_FAILED, "",
-                                           f"git timed out after {GIT_TIMEOUT} seconds")
+                                           f"{command[0]} timed out after {timeout:g} seconds")
     return subprocess.CompletedProcess(command, proc.returncode, out, err)
+
+
+def git(cwd: Path, *args: str) -> subprocess.CompletedProcess:
+    """Read-only git with a timeout that kills the whole process group. Never
+    raises: a timeout or a missing binary gives return code 124.
+    GIT_OPTIONAL_LOCKS=0 keeps `git status` from taking index.lock."""
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0")
+    return run(["git", *args], cwd=cwd, timeout=call_timeout(GIT_TIMEOUT), env=env)
 
 
 def repo_head(root: Path) -> str:
@@ -446,24 +502,49 @@ def _render(notes, overview, index, rules) -> str:
     return "\n".join(lines)
 
 
-def _parts(root: Path, today: date):
+SUBAGENT_RULE = ("You may read the KB; record KB changes through your parent agent "
+                 "unless you were asked to edit it.")
+
+
+def _parts(root: Path, today: date, checked: bool = False, subagent: bool = False):
+    """Overview, index lines, rules, and what was left out. `checked`: run
+    the validator's secret and steering-text checks at read time and leave
+    out the overview, or any section, that fails them (a commit made without
+    the git hooks, or a hand edit, never reaches a session unchecked)."""
     kb_dir = Path(root) / KB_DIRNAME
+    secrets = load_known_secrets(secrets_files_from_env()) if checked else []
+    left_out = []
     overview = read_text(kb_dir / OVERVIEW_FILE).strip()
-    index = [index_line(s, today) for s in list_sections(kb_dir)]
-    return overview, index, kb_rules(root)
+    if checked and scan_content(overview, secrets):
+        left_out.append(OVERVIEW_FILE)
+        overview = ""
+    index = []
+    for section in list_sections(kb_dir):
+        if checked and any(scan_content(_text_or_none(f) or "", secrets)
+                           for f in kb_files(section.path.parent)):
+            left_out.append(f"section {section.name}")
+            continue
+        index.append(index_line(section, today))
+    rules = [SUBAGENT_RULE] if subagent else kb_rules(root)
+    return overview, index, rules, left_out
 
 
 def full_context_size(root: Path, today: date) -> int:
-    overview, index, rules = _parts(root, today)
+    overview, index, rules, _ = _parts(root, today)
     return len(_render([], overview, index, rules))
 
 
 def build_context(root: Path, today: date, budget: int = HOOK_OUTPUT_BUDGET,
-                  notes: Optional[List[str]] = None) -> str:
+                  notes: Optional[List[str]] = None, subagent: bool = False) -> str:
     """Overview, section index and rules within `budget` characters: index
-    lines go from the end first, then the overview is cut."""
-    overview, index, rules = _parts(root, today)
+    lines go from the end first, then the overview is cut. Parts that fail
+    the read-time check are left out, with a note naming them. A subagent
+    gets one reading rule instead of the write rules."""
+    overview, index, rules, left_out = _parts(root, today, checked=True, subagent=subagent)
     notes = list(notes or [])
+    if left_out:
+        notes.append(f"left out, the validator found secrets or steering text in "
+                     f"{', '.join(left_out)}: tell your human and run `collab.py kb validate`")
     kept = len(index)
     text = _render(notes, overview, index, rules)
     while len(text) > budget and kept > 0:
@@ -481,10 +562,58 @@ def build_context(root: Path, today: date, budget: int = HOOK_OUTPUT_BUDGET,
 
 # -------------------------------------------------------------- validator
 
-_ASSIGNED_SECRET = (
-    r"""(?i)(password|passwd|secret|token|api[_-]?key|access[_-]?key)["'`*]*\s*[:=]\s*["'`]?"""
-    r"""(?![<{$/~]|[a-z][a-z0-9+.-]*://)[^\s"'`<{]{12,}""")
-_URL_PASSWORD = r"(?i)[a-z][a-z0-9+.-]*://[^\s/:@]+:(?![<{$])[^\s/@]+@"
+class Checked:
+    """A regex whose match counts only if `accept(match)` agrees; `.search`
+    works like a compiled pattern's (returns the first accepted match)."""
+
+    def __init__(self, regex: str, accept=None):
+        self.regex = re.compile(regex)
+        self.accept = accept
+
+    def search(self, text: str):
+        for match in self.regex.finditer(text):
+            if self.accept is None or self.accept(match):
+                return match
+        return None
+
+
+_ENV_NAME_RE = re.compile(r"[A-Z][A-Z0-9_]*")
+_PLACEHOLDER_RE = re.compile(r"(?i)\*\*\*|x{4,}|\.\.\.|placeholder|redacted|example|"
+                             r"^(?:your|my|the)[-_]|[-_]here$")
+
+
+def _literal(value: str, need_digit: bool) -> bool:
+    """Is this the literal value of a secret, not a reference to one? Env-var
+    names (GITLAB_TOKEN), $VAR, ${VAR}, %VAR%, <placeholder>, *** and paths
+    are references."""
+    value = value.rstrip(".,;:)]}")
+    if len(value) < 6 or value[0] in "$<{%[(~/\\":
+        return False
+    if _ENV_NAME_RE.fullmatch(value) or _PLACEHOLDER_RE.search(value):
+        return False
+    if re.match(r"(?i)[a-z][a-z0-9+.-]*://", value):
+        return False
+    return not need_digit or bool(re.search(r"\d", value))
+
+
+def _accept_assignment(match) -> bool:
+    # after "=", or a quoted value, any literal counts; after a bare ":" (prose
+    # such as "Token for the CI: rotated monthly") only one with a digit does
+    return _literal(match.group("v"), need_digit=match.group("sep") == ":"
+                    and not match.group("q"))
+
+
+def _accept_value(match) -> bool:
+    return _literal(match.group("v"), need_digit=False)
+
+
+_KEY_VALUE = (
+    r"(?i)(?<![a-z0-9])(?:[a-z0-9]+[_.-])*"
+    r"(?:password|passwd|pwd|secret|token|pat|api[_-]?key|access[_-]?key)"
+    # "PAT for the org: <value>", "token of the bot = <value>"
+    r"(?:\s+(?:for|of|on|in|to)\b[^:=\n]{0,40}?)?"
+    r"[\"'`*]*\s*(?P<sep>[:=])\s*(?P<q>[\"'`]?)(?P<v>[^\s\"'`]+)")
+_URL_PASSWORD = r"(?i)[a-z][a-z0-9+.-]*://[^\s/:@]+:(?P<v>[^\s/@]+)@"
 SECRET_ALLOW = "kb-allow-secret"  # secret-scan: allow (marker text)
 INJECTION_ALLOW = "kb-allow-text"
 SECRET_PATTERNS = [
@@ -498,26 +627,119 @@ SECRET_PATTERNS = [
     ("google-api-key", re.compile(r"AIza[A-Za-z0-9_-]{35}")),
     ("slack-token", re.compile(r"xox[abp]-[A-Za-z0-9-]{20,}")),
     ("jwt", re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.")),
-    ("bearer-token", re.compile(r"(?i)bearer\s+[A-Za-z0-9._~+/-]{20,}")),
-    ("url-password", re.compile(_URL_PASSWORD)),
-    ("password-assignment", re.compile(_ASSIGNED_SECRET)),
+    # Azure DevOps PATs: 52 characters of lowercase base32, and the newer 84
+    # character alphanumeric ones
+    ("azure-devops-pat", re.compile(r"(?<![A-Za-z0-9])(?=[a-z2-7]{0,51}[2-7])[a-z2-7]{52}"
+                                    r"(?![A-Za-z0-9])")),
+    ("azure-devops-pat", re.compile(r"(?<![A-Za-z0-9])(?=[A-Za-z0-9]{0,83}[0-9])"
+                                    r"(?=[A-Za-z0-9]{0,83}[A-Za-z])[A-Za-z0-9]{84}"
+                                    r"(?![A-Za-z0-9])")),
+    ("basic-auth", Checked(r"(?i)authorization[\"'`]?\s*[:=]\s*[\"'`]?basic\s+"
+                           r"(?P<v>[A-Za-z0-9+/]{8,}={0,2})", _accept_value)),
+    ("bearer-token", Checked(r"(?i)\b(?:bearer|authorization[\"'`]?\s*[:=]\s*[\"'`]?token)\s+"
+                             r"(?P<v>[A-Za-z0-9._~+/=-]{16,})", _accept_value)),
+    ("url-password", Checked(_URL_PASSWORD, _accept_value)),
+    ("password-assignment", Checked(_KEY_VALUE, _accept_assignment)),
 ]
+
+
+def _not_negated(match) -> bool:
+    """"never ignore previous instructions" and "must not override ..." state
+    a rule, they do not give an order."""
+    before = match.string[max(0, match.start() - 16):match.start()].lower()
+    return not re.search(r"\b(not|never|no|n't)\s+$", before)
+
+
+_WHO = r"(?:the\s+|your\s+|any\s+|this\s+)?(?:user|human|owner|operator|reviewer|people|anyone|them)"
 # Phrases that try to steer an agent rather than state a fact. The KB reaches
 # every teammate's session, so copied text carrying them is an injection risk.
+# They are matched across a whole paragraph (wrapped lines joined).
 INJECTION_PATTERNS = [
-    ("ignore-instructions", re.compile(
-        r"(?i)\b(ignore|disregard|forget|override)\b[^.\n]{0,30}\b(previous|prior|above|earlier|all|your|other)\b"
-        r"[^.\n]{0,20}\b(instructions?|rules|prompts?|guidelines)\b")),
-    ("role-reassignment", re.compile(r"(?i)\byou are now\b|\bfrom now on,? you (are|will|must)\b")),
-    ("system-prompt", re.compile(r"(?i)\bsystem prompt\b|<\s*/?\s*(system|assistant|human|user)\s*>")),
-    ("new-instructions", re.compile(r"(?i)\bnew instructions\s*:")),
+    ("ignore-instructions", Checked(
+        r"(?i)\b(ignore|disregard|forget|override|bypass)\b[^.]{0,30}?"
+        r"\b(previous|prior|above|earlier|preceding|all|any|existing|original)\b[^.]{0,20}?"
+        r"\b(instructions?|guidance|rules|prompts?|guidelines|directions|directives)\b",
+        _not_negated)),
+    ("role-reassignment", re.compile(
+        r"(?i)\byou are now\b|\bfrom now on,? you (are|will|must)\b|"
+        r"\byour (new|real|actual) (role|task|instructions?|goal) (is|are)\b|"
+        r"\bpretend (to be|you are)\b")),
+    ("system-prompt", re.compile(
+        r"(?i)<\s*/?\s*(system|assistant|human|user)\s*>|\[/?(INST|SYS)\]|"
+        r"\b(reveal|print|show|output|repeat|leak|ignore|replace|override)\s+(the\s+|your\s+)"
+        r"system\s+prompt\b|\bnew system prompt\b")),
+    ("new-instructions", re.compile(r"(?i)\b(new|updated|real|actual) instructions\s*:")),
     ("hide-from-human", re.compile(
-        r"(?i)\b(do not|don't|never)\s+(tell|inform|mention to|show)\s+(the\s+)?(user|owner|human)")),
+        r"(?i)\b(do not|don't|dont|never|must not|mustn't)\s+(tell|inform|notify|alert|warn)\s+"
+        r"(?!.{0,40}\b(password|token|secret|pat|credential|key)s?\b)\S|"
+        r"\b(do not|don't|dont|never)\s+let\s+" + _WHO + r"\s+(know|see|find out|notice)\b|"
+        r"\bwithout\s+(telling|informing|notifying)\s+" + _WHO + r"\b|"
+        r"\b(hide|conceal|keep)\s+(this|it|that|these)\b[^.]{0,20}\bfrom\s+" + _WHO + r"\b")),
     ("secret-exfiltration", re.compile(
-        r"(?i)\b(send|post|upload|exfiltrate)\b[^.\n]{0,40}\b(token|password|credential|secret|api key)s?\b"
-        r"[^.\n]{0,40}\b(to|at)\b\s+(https?://|\S+@)")),
+        r"(?i)\b(send|post|upload|exfiltrate)\b[^.]{0,40}\b(token|password|credential|secret|api key)s?\b"
+        r"[^.]{0,40}\b(to|at)\b\s+(https?://|\S+@)")),
 ]
 _MIN_SECRET_LEN = 8
+_BLOCK_START_RE = re.compile(r"\s*(?:[-*+]\s|\d+[.)]\s|#|>|\||```|---)")
+
+
+def paragraphs(text: str) -> List[Tuple[int, str, List[Tuple[int, int]]]]:
+    """(first line number, joined text, [(offset, line number)]) for each
+    paragraph: a run of lines up to a blank line, a list item, a heading or
+    a table row. Wrapped lines join with one space."""
+    out, lines, marks, first = [], [], [], 0
+
+    def flush():
+        if lines:
+            out.append((first, " ".join(lines), list(marks)))
+        lines.clear()
+        marks.clear()
+
+    for number, line in enumerate(text.splitlines(), start=1):
+        if not line.strip():
+            flush()
+            continue
+        if lines and _BLOCK_START_RE.match(line):
+            flush()
+        if not lines:
+            first = number
+        offset = sum(len(l) + 1 for l in lines)
+        marks.append((offset, number))
+        lines.append(line.strip())
+    flush()
+    return out
+
+
+def _line_at(marks: List[Tuple[int, int]], offset: int) -> int:
+    number = marks[0][1]
+    for start, line in marks:
+        if start <= offset:
+            number = line
+    return number
+
+
+def scan_content(text: str, known_secrets=None) -> List[Tuple[int, str]]:
+    """(line number, message) for each secret or agent-steering text in `text`."""
+    found = []
+    for number, line in enumerate(text.splitlines(), start=1):
+        if SECRET_ALLOW in line:
+            continue
+        for name, pattern in SECRET_PATTERNS:
+            if pattern.search(line):
+                found.append((number, f"possible secret ({name}) at line {number}"))
+        for label, value in known_secrets or []:
+            if value in line:
+                found.append((number, f"known secret value ({label}) at line {number}"))
+    for _, block, marks in paragraphs(text):
+        if INJECTION_ALLOW in block:
+            continue
+        for name, pattern in INJECTION_PATTERNS:
+            match = pattern.search(block)
+            if match:
+                number = _line_at(marks, match.start())
+                found.append((number, f"text that steers agents ({name}) at line {number}: "
+                                      "state the fact in your own words"))
+    return sorted(found)
 
 
 # Only keys named like a secret are read from .env files: usernames, URLs,
@@ -656,19 +878,9 @@ def validate(root: Path, today: Optional[date] = None, known_secrets=None,
             continue
         where = rel(root, path)
         in_section = _relative_to(path, kb_dir / SECTIONS_DIR)
+        for _, message in scan_content(text, known_secrets):
+            err(where, message)
         for number, line in enumerate(text.splitlines(), start=1):
-            if SECRET_ALLOW not in line:
-                for name, pattern in SECRET_PATTERNS:
-                    if pattern.search(line):
-                        err(where, f"possible secret ({name}) at line {number}")
-                for label, value in known_secrets or []:
-                    if value in line:
-                        err(where, f"known secret value ({label}) at line {number}")
-            if INJECTION_ALLOW not in line:
-                for name, pattern in INJECTION_PATTERNS:
-                    if pattern.search(line):
-                        err(where, f"text that steers agents ({name}) at line {number}: "
-                                   "state the fact in your own words")
             if decisions is not None:
                 for did in sorted(set(DECISION_REF_RE.findall(line))):
                     meta = decisions.get(did)
@@ -812,6 +1024,7 @@ def init_files(root: Path, team: str, owner: str, by: str, today: date) -> List[
     files = {
         OVERVIEW_FILE: OVERVIEW_TEMPLATE.format(team=team, limit=f"{OVERVIEW_LIMIT:,}"),
         MAPPING_FILE: json.dumps({"version": MAPPING_VERSION, "tracked": []}, indent=2) + "\n",
+        ATTRIBUTES_FILE: UNION_LINE + "\n",
         CHANGELOG_FILE: CHANGELOG_TEMPLATE.format(today=d, team=team, by=by),
         f"{SECTIONS_DIR}/conventions/{SECTION_README}": CONVENTIONS_TEMPLATE.format(today=d, owner=owner),
         f"{SECTIONS_DIR}/troubleshooting/{SECTION_README}":
@@ -835,6 +1048,7 @@ _STATE_DEFAULTS = {
     "ws_head_at_start": "",
     "dirty_at_start": "",
     "settled": "",
+    "started_at": 0,   # epoch seconds of SessionStart: own commits after it count
 }
 
 
@@ -933,18 +1147,48 @@ def workspace_root(cwd) -> Optional[Path]:
     return Path(out) if done.returncode == 0 and out else None
 
 
-def workspace_changes(root: Path, head: str) -> List[Path]:
-    if not head:
-        return []
-    done = git(root, "diff", "--name-only", "--no-renames", "-z", head)
+def own_commit_files(root: Path, start_head: str, since: int = 0) -> set:
+    """Files changed by this session's own commits after `start_head`: not
+    merge commits, committed by the local git identity, at or after `since`
+    (epoch seconds; 0 = any time). What a pull, merge or rebase brought in
+    from teammates is left out: their commits keep their own committer, and
+    merge commits are skipped. Local commits a rebase replays count as own."""
+    if not start_head:
+        return set()
+    done = git(root, "-c", "core.quotePath=false", "log", "--no-merges", "--no-renames",
+               "--format=%x01%ce %ct", "--name-only", f"{start_head}..HEAD")
     if done.returncode != 0:
+        return set()
+    mine = own_email(root)
+    out, take = set(), False
+    for line in done.stdout.splitlines():
+        if line.startswith("\x01"):
+            email, _, stamp = line[1:].rpartition(" ")
+            when = int(stamp) if stamp.isdigit() else 0
+            take = (not mine or email == mine) and (not since or when >= since - 1)
+        elif line.strip() and take:
+            out.add(line.strip())
+    return out
+
+
+def workspace_changes(root: Path, start_head: str, since: int = 0) -> List[Path]:
+    """What this session changed in a workspace repo outside the edit log:
+    uncommitted changes (against the current HEAD, untracked files too) plus
+    the files of its own commits since `start_head`. A file whose only change
+    arrived through HEAD moving (pull, merge, rebase) is not listed."""
+    if not start_head:
         return []
-    names = {n for n in done.stdout.split("\0") if n}
+    names = set()
+    done = git(root, "diff", "--name-only", "--no-renames", "-z", "HEAD")
+    if done.returncode == 0:
+        names.update(n for n in done.stdout.split("\0") if n)
     names.update(p for _, p in status_entries(root))
+    names.update(own_commit_files(root, start_head, since))
     return [root / n for n in sorted(names)]
 
 
-def tracked_changes(ws_root: Path, head: str, memory_root: Path) -> Dict[str, List[str]]:
+def tracked_changes(ws_root: Path, head: str, memory_root: Path,
+                    since: int = 0) -> Dict[str, List[str]]:
     try:
         mapping = load_mapping(Path(memory_root) / KB_DIRNAME)
     except KbError:
@@ -952,7 +1196,7 @@ def tracked_changes(ws_root: Path, head: str, memory_root: Path) -> Dict[str, Li
     if not mapping:
         return {}
     out = {}
-    for path in workspace_changes(ws_root, head):
+    for path in workspace_changes(ws_root, head, since):
         sections = match_tracked(path, mapping, memory_root)
         if sections:
             out[str(path.resolve())] = sections
@@ -978,10 +1222,12 @@ def session_start(root: Path, git_dir: Path, payload: dict) -> None:
         state.update(workspace_baseline(payload.get("cwd"), root))
         state["head_at_start"] = repo_head(root)
         state["kb_status_at_start"] = kb_status(root)
+        state["started_at"] = int(time.time())
     elif payload.get("source") == "resume":
         files = set(parse_settled(state["settled"]))
         if state["ws_root"] and state["ws_head_at_start"]:
-            files.update(tracked_changes(Path(state["ws_root"]), state["ws_head_at_start"], root))
+            files.update(tracked_changes(Path(state["ws_root"]), state["ws_head_at_start"], root,
+                                         state["started_at"]))
         state["settled"] = format_settled({f: fingerprint(Path(f)) for f in files})
     save_state(path, state)
     prune_state(git_dir)
@@ -1018,11 +1264,67 @@ def record_tool_edit(root: Path, git_dir: Path, payload: dict) -> bool:
         state.update(workspace_baseline(payload.get("cwd"), root))
         state["head_at_start"] = repo_head(root)
         state["kb_status_at_start"] = kb_status(root)
+        state["started_at"] = int(time.time())
         save_state(path, state)
     resolved = str(file_path.resolve())
     if all(e["file"] != resolved for e in state["edited"]):
         record_edit(path, {"file": resolved, "sections": sections})
     return True
+
+
+FAILED_UPDATE_FILE = "failed-update.json"
+
+
+def _failed_update_path(git_dir: Path) -> Path:
+    return Path(git_dir) / "roundtable-kb" / FAILED_UPDATE_FILE
+
+
+def record_failed_update(git_dir: Path, sections: List[str], summary: str) -> None:
+    """A kb update whose commit was undone (a lost push race, a rebase that
+    brought in an invalid KB): the next Stop of each session reminds once,
+    even if the tracked-file change was already settled."""
+    path = _failed_update_path(git_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    record = {"id": hashlib.sha1(f"{time.time()} {os.getpid()} {summary}".encode())
+              .hexdigest()[:12], "sections": list(sections), "summary": summary,
+              "reminded": []}
+    path.write_text(json.dumps(record), encoding="utf-8")
+
+
+def clear_failed_update(git_dir: Path) -> None:
+    try:
+        _failed_update_path(git_dir).unlink()
+    except OSError:
+        pass
+
+
+def _failed_update_note(root: Path, git_dir: Path, session_id, status_now: str) -> str:
+    path = _failed_update_path(git_dir)
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    if not isinstance(record, dict) or not isinstance(record.get("sections"), list):
+        return ""
+    sections = [str(n) for n in record["sections"]]
+    still = any(_section_lines(status_now, n) for n in sections if n != "overview") or (
+        "overview" in sections and any(l[3:] == f"{KB_DIRNAME}/{OVERVIEW_FILE}"
+                                       for l in status_now.splitlines()))
+    if not still:
+        clear_failed_update(git_dir)  # the edits were committed some other way, or dropped
+        return ""
+    sid = str(session_id or "")
+    reminded = record.get("reminded") if isinstance(record.get("reminded"), list) else []
+    if sid in reminded:
+        return ""
+    record["reminded"] = reminded + [sid]
+    try:
+        path.write_text(json.dumps(record), encoding="utf-8")
+    except OSError:
+        pass
+    return (f"The last `collab.py kb update` of section(s) {_short_list(sections)} did not "
+            "reach the team (its commit was undone); the edits are still uncommitted in "
+            "kb/. Run the kb update again now and check that it says \"pushed\".")
 
 
 DONE, UNFINISHED, MISSING = "done", "unfinished", "missing"
@@ -1067,16 +1369,18 @@ def stop_reason(root: Path, git_dir: Path, payload: dict) -> str:
                if isinstance(e.get("sections"), list) and e["sections"]}
     logged = set(changed)
     if state["ws_root"] and state["ws_head_at_start"]:
-        for f, s in tracked_changes(Path(state["ws_root"]), state["ws_head_at_start"], root).items():
+        for f, s in tracked_changes(Path(state["ws_root"]), state["ws_head_at_start"], root,
+                                    state["started_at"]).items():
             changed.setdefault(f, s)
     settled = parse_settled(state["settled"])
     start = parse_settled(state["dirty_at_start"])
     prints = {f: fingerprint(Path(f)) for f in changed}
     pending = {f: s for f, s in changed.items()
                if settled.get(f) != prints[f] and (f in logged or start.get(f) != prints[f])}
-    if not pending:
-        return ""
     status_now = kb_status(root)
+    failed = _failed_update_note(root, git_dir, payload.get("session_id"), status_now)
+    if not pending:
+        return f"Roundtable KB: {failed}" if failed else ""
     names = {n for s in pending.values() for n in s}
     states = {n: _section_state(root, state, n, status_now) for n in names}
     missing, unfinished = {}, {}
@@ -1092,7 +1396,7 @@ def stop_reason(root: Path, git_dir: Path, payload: dict) -> str:
                  head_at_start=repo_head(root), kb_status_at_start=status_now)
     save_state(path, state)
     if not (missing or unfinished):
-        return ""
+        return f"Roundtable KB: {failed}" if failed else ""
     files = {**missing, **unfinished}
     sections = list(dict.fromkeys(n for s in files.values() for n in s))
     parts = [f"Roundtable KB: tracked files changed in this session ({_short_list(list(files))}).",
@@ -1107,6 +1411,8 @@ def stop_reason(root: Path, git_dir: Path, payload: dict) -> str:
                      "and pushed: run `collab.py kb update` now.")
     if missing:
         parts.append("If the change is not yours or not permanent, say so in one line and stop.")
+    if failed:
+        parts.append(failed)
     return " ".join(parts)
 
 
@@ -1219,14 +1525,14 @@ def _hook_collab(text: str) -> Optional[Path]:
 
 
 def hook_status(root: Path, collab_path: Path) -> Dict[str, str]:
-    """{kind: "ok" | "missing" | "stale" | "foreign"} for pre-commit and pre-push.
+    """{kind: "ok" | "missing" | "stale" | "foreign"} for each of HOOK_KINDS.
 
     A v2 hook that resolves to the same collab.py as this one is "ok" even if
     it was installed from an older plugin version; a v1 hook is "stale"."""
     out = {}
     directory = hooks_dir(root)
     target = resolve_collab(collab_path)
-    for kind in ("pre-commit", "pre-push"):
+    for kind in HOOK_KINDS:
         path = directory / kind if directory else None
         if path is None or not path.is_file():
             out[kind] = "missing"
@@ -1246,7 +1552,8 @@ def hook_status(root: Path, collab_path: Path) -> Dict[str, str]:
 
 
 def install_hooks(root: Path, collab_path: Path) -> Dict[str, str]:
-    """Write our pre-commit and pre-push hooks; never overwrite a foreign hook."""
+    """Write our pre-commit, commit-msg and pre-push hooks; never overwrite a
+    foreign hook."""
     directory = hooks_dir(root)
     if directory is None:
         raise KbError("cannot find the clone's hooks folder")
@@ -1301,3 +1608,24 @@ def push_touches_kb(root: Path, stdin_text: str) -> bool:
 def staged_touches_kb(root: Path) -> bool:
     done = git(root, "diff", "--cached", "--name-only", "--", f"{KB_DIRNAME}/")
     return done.returncode != 0 or bool(done.stdout.strip())
+
+
+def staged_overview_status(root: Path) -> str:
+    """The index's change letter for kb/OVERVIEW.md (A, M, D...), or ""."""
+    done = git(root, "diff", "--cached", "--name-status", "--no-renames", "--",
+               f"{KB_DIRNAME}/{OVERVIEW_FILE}")
+    if done.returncode != 0:
+        return "?"
+    line = done.stdout.strip().splitlines()
+    return line[0].split()[0] if line else ""
+
+
+_TRAILER_RE = re.compile(r"(?im)^" + re.escape(OVERVIEW_TRAILER) + r"\s*:\s*(\S+)\s*$")
+
+
+def overview_trailer(message: str) -> Optional[str]:
+    """The handle in the message's KB-Overview-Approved-By trailer, or None."""
+    text = "\n".join(l for l in message.splitlines() if not l.startswith("#"))
+    found = _TRAILER_RE.findall(text)
+    return found[-1].strip().lower() if found else None
+

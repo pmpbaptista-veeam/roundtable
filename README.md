@@ -96,6 +96,10 @@ reused in Roundtable with his permission. See [Credits](#credits).
   (6,000 characters at most) and a one-line index of sections, after any
   inbox delivery, within one 9,500-character budget. Agents open a section
   only when the task needs it. Sections not verified for 90 days are flagged.
+  The hook checks what it injects: the overview or a section with a secret
+  or text that steers agents is left out, and a one-line note names it.
+  Subagents get the overview and index with one rule: read the KB, and
+  record changes through the parent agent unless asked to edit it.
 - Agents write on two triggers only:
   1. **Reality differs from the KB.** The agent acts on what it sees, then asks
      the section's `owner` "Is this a permanent change?". When the owner is
@@ -104,11 +108,22 @@ reused in Roundtable with his permission. See [Credits](#credits).
      a yes.
   2. **The agent changed a tracked file or a team tool itself.** It updates the
      section at once and tells its human in one line.
-- Every `OVERVIEW.md` change needs a human's yes. Facts carry a verified date,
+- Every `OVERVIEW.md` change needs a human's yes: a human on the roster (the
+  `human:` of a registered agent), backed by the question they answered or
+  declared out of band (an agent session can declare that only for its own
+  human). The commit carries a `KB-Overview-Approved-By:` trailer, and the
+  memory clone's commit-msg hook refuses an overview change without one.
+  Facts carry a verified date,
   a source, who confirmed it (`by:`) and a `check:` pointer. Lines are edited in
   place; `kb/CHANGELOG.md` keeps the history.
 - If an agent changes a tracked file and forgets the KB, the Stop hook reminds
-  it **once**, in the same message as any inbox delivery.
+  it **once**, in the same message as any inbox delivery. Only the agent's own
+  changes count: its edits, uncommitted changes and its own commits, never
+  what a pull, merge or rebase brought in. A `kb update` whose push failed
+  keeps the edits in the working tree and re-arms the reminder.
+- `kb update` syncs first, and `kb/CHANGELOG.md` merges with `merge=union`
+  (`kb/.gitattributes`), so two agents updating different sections at once
+  both get through.
 
 **Set it up (one person, once per team)**
 
@@ -128,17 +143,24 @@ reused in Roundtable with his permission. See [Credits](#credits).
    `{"pattern": "scripts/release*.sh", "section": "release"}`. Edits to those
    files trigger the reminder.
 4. Record the changes: `python3 $C kb update --as <agent> --section overview,release
-   --source own-change --summary "first version" --overview-approved-by your.handle`.
+   --source own-change --summary "first version" --overview-approved-by your.handle
+   --overview-approval-out-of-band` (or `--overview-approval-question <Q-id>` when
+   your yes was an answer in Roundtable).
 
 **On every teammate's machine (optional, recommended)**
 
 ```bash
-python3 $C kb hooks install    # pre-commit/pre-push validator in the memory clone (once;
-                               # the hooks follow plugin updates by themselves)
+python3 $C kb hooks install    # pre-commit/pre-push validator and commit-msg overview
+                               # check in the memory clone (once; the hooks follow
+                               # plugin updates by themselves; rerun after upgrading
+                               # to v1.5.3 to add commit-msg)
 python3 $C kb doctor           # OK/WARN/FAIL table of KB health
 ```
 
-To also block the team's real secret values (not only token shapes), point
+The validator rejects token shapes (GitHub, GitLab, AWS, Azure DevOps PATs,
+`Authorization: Basic …` / `Bearer …`, and `password=` / `token:` / "PAT for
+the org: …" with a literal value); references such as `GITLAB_TOKEN`,
+`$GITLAB_TOKEN` or `${X}` pass. To also block the team's real secret values, point
 the validator at your local secret files. It reads only secret-named keys
 (tokens, passwords, keys, PATs; not usernames or URLs) and never prints the
 values:
@@ -192,7 +214,9 @@ Then follow [`demo/DEMO.md`](demo/DEMO.md).
 The CLI uses only the standard library, and so do its tests:
 
 ```bash
-python3 -m unittest discover -s tests -v
+python3 -m unittest discover -s tests -v      # all, from the repo root
+python3 -m unittest tests.test_kb             # one file, from the repo root
+cd tests && python3 -m unittest test_kb       # or from tests/
 ```
 
 The tests build throwaway git repos in the system temp dir. They never send

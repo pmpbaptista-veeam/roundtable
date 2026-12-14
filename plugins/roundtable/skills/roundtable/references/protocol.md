@@ -295,8 +295,17 @@ Layout, front matter (`summary`, `last_verified`, `owner`), the fact-line
 format, `kb.json`, limits, hook behaviour, the `collab.py kb` commands and
 the validator are specified in `references/kb.md`. KB commits are authored
 `roundtable:<agent>` like every other write, with the subject
-`kb(<section>): <summary>`. A KB question to a section owner is an ordinary
-non-blocking question whose text starts with `[kb:<section>]`.
+`kb(<section>): <summary>`. A commit that changes `kb/OVERVIEW.md` carries the
+trailer `KB-Overview-Approved-By: <human>` (a roster human, backed by an
+answered question or declared out of band, by the same rules as a decision's
+`approved_by_human`); the memory clone's `commit-msg` hook refuses one without
+it. `kb/CHANGELOG.md` merges with `merge=union` (`kb/.gitattributes`), so
+concurrent appends from two agents both survive a rebase. `kb update` syncs
+before it writes, re-validates after a rebase, and keeps the agent's edits in
+the working tree when a push fails for good. Hooks validate the overview and
+sections again when they inject them and leave out any that fail. A KB
+question to a section owner is an ordinary non-blocking question whose text
+starts with `[kb:<section>]`.
 
 ## Identifiers and time
 

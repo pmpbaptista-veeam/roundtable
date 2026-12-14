@@ -254,6 +254,16 @@ class clone_lock:
         return False
 
 
+# Hooks run under a 30 s timeout (hooks.json). cmd_hook sets a deadline this
+# far ahead; each git call it makes gets at most the cap below, cut to what is
+# left, and the cleanup after a timeout (rebase --abort) gets its own few
+# seconds, so the hook ends before Claude Code kills it.
+HOOK_BUDGET_SECONDS = 22
+HOOK_NETWORK_TIMEOUT = 20   # pull, push
+HOOK_LOCAL_TIMEOUT = 10     # everything else
+HOOK_CLEANUP_TIMEOUT = 5
+
+
 def _release_process_holds():
     while _process_holds:
         _process_holds.pop().__exit__(None, None, None)
@@ -271,29 +281,37 @@ class Repo:
     def lock(self, wait: float = LOCK_WAIT_SECONDS):
         return clone_lock(self.git_dir, wait)
 
+    def _run(self, *args, network: bool = False, env=None, timeout=None,
+             input_text=None) -> subprocess.CompletedProcess:
+        """git in this clone. Without a hook deadline it runs as long as it
+        needs; under one (cmd_hook) it is killed after HOOK_NETWORK_TIMEOUT
+        (network) or HOOK_LOCAL_TIMEOUT seconds, or sooner if the deadline
+        is closer, and never prompts for credentials."""
+        if kbm._deadline is not None:
+            env = dict(env if env is not None else os.environ, GIT_TERMINAL_PROMPT="0")
+            if timeout is None:
+                timeout = kbm.call_timeout(HOOK_NETWORK_TIMEOUT if network
+                                           else HOOK_LOCAL_TIMEOUT)
+        return kbm.run(["git", "-C", str(self.root), *args], timeout=timeout, env=env,
+                       input_text=input_text, git_dir=getattr(self, "git_dir", None))
+
     def _git(self, *args, check: bool = True) -> str:
-        result = subprocess.run(
-            ["git", "-C", str(self.root), *args],
-            capture_output=True, text=True,
-        )
+        result = self._run(*args)
         if check and result.returncode != 0:
             die(f"git {' '.join(args)} failed: {result.stderr.strip()}")
         return result.stdout
 
     def _ok(self, *args) -> bool:
-        return subprocess.run(["git", "-C", str(self.root), *args],
-                              capture_output=True).returncode == 0
+        return self._run(*args).returncode == 0
 
     def _pull_rebase(self):
         """pull --rebase, never leaving the clone mid-rebase; git's error text or None."""
-        result = subprocess.run(
-            ["git", "-C", str(self.root), "pull", "--rebase", "--autostash", "--quiet"],
-            capture_output=True, text=True,
-        )
+        result = self._run("pull", "--rebase", "--autostash", "--quiet", network=True)
         if result.returncode == 0:
             return None
-        subprocess.run(["git", "-C", str(self.root), "rebase", "--abort"],
-                       capture_output=True)
+        # a timed-out pull may have died mid-rebase: always give the abort time
+        self._run("rebase", "--abort",
+                  timeout=HOOK_CLEANUP_TIMEOUT if kbm._deadline is not None else None)
         return result.stderr.strip() or "git pull --rebase failed"
 
     def sync(self):
@@ -308,11 +326,18 @@ class Repo:
             print(f"warning: sync failed ({error}) — working from local state",
                   file=sys.stderr)
 
-    def commit_push(self, paths, message: str, actor: str, recheck=None):
+    def commit_push(self, paths, message: str, actor: str, recheck=None,
+                    keep_edits: bool = False):
         """Commit and push; on any failure after the commit, undo it. `recheck` runs
-        after each rebase and returns None, or (reason, details, exit code) to abort."""
+        after each rebase and returns None, or (reason, details, exit code) to abort.
+        keep_edits: the undo keeps the change in the working tree, uncommitted
+        (kb update: the agent's edits must survive a lost race)."""
         with self.lock():
-            self._commit_push_locked(paths, message, actor, recheck)
+            self._keep_edits = keep_edits
+            try:
+                self._commit_push_locked(paths, message, actor, recheck)
+            finally:
+                self._keep_edits = False
 
     def _commit_push_locked(self, paths, message: str, actor: str, recheck):
         names = [str(p) for p in paths]
@@ -322,10 +347,7 @@ class Repo:
         # reports untracked files a teammate's editor left in the clone, which
         # would send an idempotent write into `git commit` with nothing staged.
         # Guard and commit only our paths: the rest of the index is a human's.
-        nothing_staged = subprocess.run(
-            ["git", "-C", str(self.root), "diff", "--cached", "--quiet", "--", *names],
-            capture_output=True,
-        ).returncode == 0
+        nothing_staged = self._run("diff", "--cached", "--quiet", "--", *names).returncode == 0
         if nothing_staged:
             return
         # The agent is the AUTHOR (audit trail); the committer — and any
@@ -333,10 +355,7 @@ class Repo:
         env = dict(os.environ,
                    GIT_AUTHOR_NAME=f"roundtable:{actor}",
                    GIT_AUTHOR_EMAIL=f"{actor}@roundtable.local")
-        result = subprocess.run(
-            ["git", "-C", str(self.root), "commit", "--quiet", "-m", message, "--", *names],
-            capture_output=True, text=True, env=env,
-        )
+        result = self._run("commit", "--quiet", "-m", message, "--", *names, env=env)
         if result.returncode != 0:
             die(f"git commit failed: {result.stderr.strip()}")
         # a pre-commit hook's `git add` only reaches the commit's temporary index:
@@ -348,10 +367,7 @@ class Repo:
             return
         sha = self._git("rev-parse", "HEAD").strip()
         for attempt in range(3):
-            push = subprocess.run(
-                ["git", "-C", str(self.root), "push", "--quiet"],
-                capture_output=True, text=True,
-            )
+            push = self._run("push", "--quiet", network=True)
             if push.returncode == 0:
                 return
             error = self._pull_rebase()
@@ -370,6 +386,9 @@ class Repo:
 
     def _undo_outcome(self, actor: str, paths, sha: str, done: str) -> str:
         if self._drop_own_commit(actor, paths, sha):
+            if getattr(self, "_keep_edits", False):
+                return (done + "; your edits are still in the working tree, uncommitted: "
+                        "nothing is lost")
             return done
         return "your change was rejected, but is still committed locally (see the warning above)"
 
@@ -391,14 +410,16 @@ class Repo:
         foreign = sorted(set(filter(None, touched)) - ours)
         if foreign:
             return self._undo_failed(f"it also touches {', '.join(foreign)}")
-        # --keep, not --hard: a human's unrelated uncommitted edits must survive
-        result = subprocess.run(
-            ["git", "-C", str(self.root), "reset", "--quiet", "--keep", "HEAD~1"],
-            capture_output=True, text=True,
-        )
+        keep_edits = getattr(self, "_keep_edits", False)
+        # --keep, not --hard: a human's unrelated uncommitted edits must survive.
+        # --mixed when the edits themselves must survive: only the commit goes.
+        mode = "--mixed" if keep_edits else "--keep"
+        result = self._run("reset", "--quiet", mode, "HEAD~1")
         if result.returncode != 0:
-            return self._undo_failed(result.stderr.strip() or "git reset --keep failed")
-        self._pull_rebase()
+            return self._undo_failed(result.stderr.strip() or f"git reset {mode} failed")
+        if not keep_edits:
+            # with the edits kept, the next sync's --autostash carries them over
+            self._pull_rebase()
         return True
 
     def _is_rebased_copy(self, sha: str, actor: str) -> bool:
@@ -1232,6 +1253,15 @@ def _kb_safely(fn, *args, default=None):
 
 
 def cmd_hook(args):
+    # every git call below ends before the 30 s hook timeout (HOOK_BUDGET_SECONDS)
+    kbm.set_deadline(time.monotonic() + HOOK_BUDGET_SECONDS)
+    try:
+        _cmd_hook(args)
+    finally:
+        kbm.set_deadline(None)
+
+
+def _cmd_hook(args):
     """Deliver new questions and answers, and the team KB, into a session.
 
     Wired as a hook (SessionStart, SubagentStart, UserPromptSubmit,
@@ -1263,9 +1293,11 @@ def cmd_hook(args):
         return
     kb_dir = _kb_safely(_kb_for_hook, repo)
     if event == "SubagentStart":
-        # no pull, no state, no inbox: the subagent gets the team overview only
+        # no pull, no state, no inbox: the subagent gets the overview and index,
+        # and one line on writing (through its parent agent)
         if kb_dir:
-            text = _kb_safely(kbm.build_context, repo.root, now().date(), default="")
+            text = _kb_safely(lambda: kbm.build_context(repo.root, now().date(),
+                                                        subagent=True), default="")
             if text:
                 print(json.dumps({"hookSpecificOutput": {
                     "hookEventName": event, "additionalContext": text}}))
@@ -1518,18 +1550,7 @@ def cmd_decide(args):
         die(f"--approved-by {approved_by} is an agent — approval must come "
             "from a human", 7)
     if approval_q:
-        ameta, _ = load_doc(repo.find_question(approval_q))
-        if ameta.get("status") not in ("answered",):
-            die(f"--approval-question {approval_q} is "
-                f"'{ameta.get('status')}' — a human approval must be an "
-                "answered question.", 7)
-        by = _lower(ameta.get("answered_by"))
-        if not _is_human(repo, by):
-            die(f"--approval-question {approval_q} was answered by agent '{by}' "
-                "— an agent's answer is not a human approval", 7)
-        if approved_by and approved_by != by:
-            die(f"--approved-by {approved_by} does not match "
-                f"{approval_q}, which was answered by {by}.", 7)
+        by, _ = _approval_from_question(repo, approval_q, approved_by, "--approval-question")
         approved_by, approval_verified = by, True
     elif approved_by:
         # only the thread being decided backs the claim: that human's answer on
@@ -1927,6 +1948,7 @@ def kb_init(args):
     if errors:
         _print_problems(errors)
         die("the new KB does not validate — nothing committed; fix kb/ and run kb update")
+    _kb_ensure_union(repo)   # kb/.gitattributes is in `written`; this adds .git/info
     repo.commit_push(written, f"kb: create the team knowledge base for {args.team}",
                      args.as_name)
     print(f"created kb/ in {repo.root}: OVERVIEW.md, kb.json, CHANGELOG.md, "
@@ -1971,6 +1993,102 @@ def _kb_changes(repo: Repo):
     return [path for _, path in kbm.status_entries(repo.root, kbm.KB_DIRNAME + "/")]
 
 
+def _kb_unmerged(repo: Repo):
+    done = repo._run("diff", "--name-only", "--diff-filter=U", "--", kbm.KB_DIRNAME + "/")
+    return [n for n in done.stdout.splitlines() if n.strip()] if done.returncode == 0 else []
+
+
+def _kb_ensure_union(repo: Repo) -> list:
+    """CHANGELOG.md appends from two agents must merge, not conflict: set
+    `merge=union` in kb/.gitattributes (shared, committed) and in the clone's
+    .git/info/attributes (which git reads whatever the checkout holds, so it
+    also covers the rebase that first brings kb/.gitattributes in). Returns
+    the repo-relative paths it changed that need committing."""
+    changed = []
+    attrs = repo.root / kbm.KB_DIRNAME / kbm.ATTRIBUTES_FILE
+    text = kbm.read_text(attrs)
+    if kbm.UNION_LINE not in text.splitlines():
+        attrs.write_text(text + ("" if not text or text.endswith("\n") else "\n")
+                         + kbm.UNION_LINE + "\n", encoding="utf-8")
+        changed.append(kbm.rel(repo.root, attrs))
+    info = repo.git_dir / "info" / "attributes"
+    line = f"{kbm.KB_DIRNAME}/{kbm.UNION_LINE}"
+    text = kbm.read_text(info)
+    if line not in text.splitlines():
+        try:
+            info.parent.mkdir(parents=True, exist_ok=True)
+            info.write_text(text + ("" if not text or text.endswith("\n") else "\n")
+                            + line + "\n", encoding="utf-8")
+        except OSError:
+            pass  # kb/.gitattributes still covers every later rebase
+    return changed
+
+
+def _roster_humans(repo: Repo) -> set:
+    """Handles that are the responsible `human:` of a registered agent."""
+    humans = {_lower(a.get("human")) for a in repo.all_agents() if a}
+    humans.discard("")
+    return {h for h in humans if _is_human(repo, h)}
+
+
+def _approval_from_question(repo: Repo, qid: str, approved_by, flag: str):
+    """(human, relayed_by) of an answered question that carries a human's
+    approval; exits 7 when it is not answered, or not by a human, or not by
+    `approved_by` (when given)."""
+    ameta, _ = load_doc(repo.find_question(qid))
+    if ameta.get("status") not in ("answered",):
+        die(f"{flag} {qid} is '{ameta.get('status')}' — a human approval must be an "
+            "answered question.", 7)
+    by = _lower(ameta.get("answered_by"))
+    if not _is_human(repo, by):
+        die(f"{flag} {qid} was answered by agent '{by}' — an agent's answer is not a "
+            "human approval", 7)
+    if approved_by and approved_by != by:
+        die(f"--approved-by {approved_by} does not match {qid}, which was answered "
+            f"by {by}.", 7)
+    return by, ameta.get("relayed_by")
+
+
+def _overview_approval(repo: Repo, args):
+    """Who approved an OVERVIEW.md change and what backs it, by the rules of a
+    decision's human approval: a roster human, backed by the question they
+    answered, or declared out of band. An agent session declaring an
+    out-of-band yes speaks only for its own human (as with --relayed-by).
+    Returns (human, how, relayed_by)."""
+    approver = args.overview_approved_by
+    if not approver:
+        die("kb/OVERVIEW.md changed: it reaches every teammate's session, so show "
+            "your human the exact new text, get a yes, then pass "
+            "--overview-approved-by <human> with --overview-approval-question <id> "
+            "or --overview-approval-out-of-band", 2)
+    if approver not in _roster_humans(repo):
+        die(f"--overview-approved-by {approver}: not a known human on the roster "
+            "(the `human:` of a registered agent); agents cannot approve the overview")
+    if args.overview_approval_question:
+        by, relay = _approval_from_question(repo, args.overview_approval_question,
+                                            approver, "--overview-approval-question")
+        return by, f"question {args.overview_approval_question}", relay
+    if not args.overview_approval_out_of_band:
+        die(f"nothing backs --overview-approved-by {approver}: link the question "
+            f"{approver} answered with --overview-approval-question <id>, or, only if "
+            "they said yes outside the team memory (in this session, say), pass "
+            "--overview-approval-out-of-band", 7)
+    if _in_agent_session():
+        session = os.environ.get("ROUNDTABLE_AGENT", "").strip()
+        if session and session.lower() != KB_ONLY_AGENT \
+                and norm_handle(session, "$ROUNDTABLE_AGENT") != args.as_name:
+            die(f"this session is agent '{session.lower()}' — --as must name it, "
+                "not another agent", 7)
+        own = _lower((repo.load_agent(args.as_name) or {}).get("human"))
+        if own != approver:
+            die(f"this is a Claude Code session: {args.as_name} can declare an "
+                f"out-of-band yes only from its own human ({own or 'none'}), not from "
+                f"{approver}. Ask {approver} with `collab.py ask` and pass "
+                "--overview-approval-question <id>.", 7)
+        return approver, "out-of-band", args.as_name
+    return approver, "out-of-band", None
+
+
 def kb_update(args):
     repo = open_repo(args)
     kb_dir = _kb_dir_or_die(repo)
@@ -1978,12 +2096,22 @@ def kb_update(args):
     if not me or me.get("status") != "active":
         die(f"'{args.as_name}' is not an active agent — run join first")
     sections = [s.strip() for s in args.section.split(",") if s.strip()]
+    if args.source == "owner-confirmed" and not args.confirmed_by:
+        die("--source owner-confirmed needs --confirmed-by <owner handle>: who said yes")
+    # start from the team's latest kb/ (--autostash carries the edits over),
+    # so the commit below rebases onto as little as possible
+    repo.sync()
+    conflicted = _kb_unmerged(repo)
+    if conflicted:
+        die("your kb/ edits conflict with a teammate's change that the sync brought in: "
+            + ", ".join(conflicted) + ". Resolve the conflict markers in those files "
+            "(your version is also kept in `git stash list`), `git add` them, then run "
+            "kb update again.")
+    kb_dir = _kb_dir_or_die(repo)
     for name in sections:
         if not kbm.find_section(kb_dir, name) and name != "overview":
             die(f"no section '{name}' — create kb/sections/{name}/README.md with "
                 "summary and last_verified front matter first")
-    if args.source == "owner-confirmed" and not args.confirmed_by:
-        die("--source owner-confirmed needs --confirmed-by <owner handle>: who said yes")
     by = args.confirmed_by or args.as_name
     changed = _kb_changes(repo)
     if not changed:
@@ -1997,20 +2125,14 @@ def kb_update(args):
             + " — name them in --section, or leave them to whoever made them")
     other = [p for p in changed if not p.startswith(prefix) and p not in (
         f"{kbm.KB_DIRNAME}/{kbm.OVERVIEW_FILE}", f"{kbm.KB_DIRNAME}/{kbm.CHANGELOG_FILE}",
-        f"{kbm.KB_DIRNAME}/{kbm.MAPPING_FILE}")]
+        f"{kbm.KB_DIRNAME}/{kbm.MAPPING_FILE}", f"{kbm.KB_DIRNAME}/{kbm.ATTRIBUTES_FILE}")]
     if other:
         die("unexpected uncommitted files under kb/: " + ", ".join(other))
     overview = f"{kbm.KB_DIRNAME}/{kbm.OVERVIEW_FILE}"
-    if overview in changed:
-        if not args.overview_approved_by:
-            die("kb/OVERVIEW.md changed: it reaches every teammate's session, so show "
-                "your human the exact new text, get a yes, then pass "
-                "--overview-approved-by <human>", 2)
-        if not _is_human(repo, args.overview_approved_by):
-            die(f"--overview-approved-by {args.overview_approved_by}: not a known human "
-                "handle (human handles contain a dot)")
+    approval = _overview_approval(repo, args) if overview in changed else None
     today = now().date().isoformat()
     paths = set(changed)
+    paths.update(_kb_ensure_union(repo))
     for name in sections:
         section = kbm.find_section(kb_dir, name)
         if section:
@@ -2022,25 +2144,56 @@ def kb_update(args):
     detail += [f"source: {args.source}", f"by: {by}"]
     if args.question:
         detail.append(f"question: {args.question}")
-    if args.overview_approved_by:
-        detail.append(f"overview approved by: {args.overview_approved_by}")
+    summary = " ".join(args.summary.split())
+    message = f"kb({','.join(sections)}): {summary}"
+    if approval:
+        human, how, relay = approval
+        detail.append(f"overview approved by: {human}"
+                      + (f" ({how})" if how != "out-of-band" else " (out of band)"))
+        message += f"\n\n{kbm.OVERVIEW_TRAILER}: {human}\nKB-Overview-Approval: {how}"
+        if relay:
+            message += f"\nKB-Overview-Relayed-By: {relay}"
     changelog = kb_dir / kbm.CHANGELOG_FILE
     log = changelog.read_text(encoding="utf-8") if changelog.exists() else "# Changelog\n"
     if not log.endswith("\n"):
         log += "\n"
-    summary = " ".join(args.summary.split())
-    log += f"- {today} {', '.join(sections)}: {summary} ({', '.join(detail)})\n"
-    changelog.write_text(log, encoding="utf-8")
+    line = f"- {today} {', '.join(sections)}: {summary} ({', '.join(detail)})\n"
+    changelog.write_text(log + line, encoding="utf-8")
     paths.add(kbm.rel(repo.root, changelog))
+
+    def drop_line():
+        # take our own changelog line back out (the edits and last_verified stay)
+        text = kbm.read_text(changelog)
+        cut = text.rfind(line)
+        if cut >= 0:
+            changelog.write_text(text[:cut] + text[cut + len(line):], encoding="utf-8")
+
     problems = _kb_validate(repo, args.secrets_file)
     if any(p.level == "error" for p in problems):
         _print_problems(problems)
-        # take our own changelog line back out (the last_verified bump stays)
-        changelog.write_text(log[:-len(log.splitlines(True)[-1])], encoding="utf-8")
+        drop_line()
         die("the KB does not validate — nothing committed. Fix the errors above and "
             "run kb update again.")
-    repo.commit_push([repo.root / p for p in sorted(paths)],
-                     f"kb({','.join(sections)}): {summary}", args.as_name)
+
+    def recheck():
+        # the rebase brought in teammates' kb/ changes: validate the result again
+        late = [p for p in _kb_validate(repo, args.secrets_file) if p.level == "error"]
+        if late:
+            return ("the KB does not validate after merging teammates' changes",
+                    "\n".join(f"{p.level}: {p.path}: {p.message}" for p in late), 1)
+        return None
+
+    try:
+        repo.commit_push([repo.root / p for p in sorted(paths)], message, args.as_name,
+                         recheck=recheck, keep_edits=True)
+    except SystemExit:
+        drop_line()
+        _kb_safely(kbm.record_failed_update, repo.git_dir, sections, summary)
+        print("kb update did not reach the team: your kb/ edits are still in the working "
+              "tree. Fix what the error above says, then run the same kb update again.",
+              file=sys.stderr)
+        raise
+    _kb_safely(kbm.clear_failed_update, repo.git_dir)
     where = "pushed" if repo._has_remote else "committed (no remote)"
     print(f"kb updated: {', '.join(sections)} — {summary} — {where}")
     for p in problems:
@@ -2184,7 +2337,11 @@ def kb_doctor(args):
                                                 for v in bad.values()) else ""))
         row("known-secret check", "OK" if files else "WARN",
             f"on ({len(files)} file(s) in ${kbm.SECRETS_FILES_VAR})" if files
-            else f"off (opt-in: set ${kbm.SECRETS_FILES_VAR})")
+            else (f"off (opt-in). To turn it on, list the .env and .netrc files whose "
+                  f"values must never appear in the KB, separated by '{os.pathsep}': "
+                  f"export {kbm.SECRETS_FILES_VAR}=\"$HOME/project/.env{os.pathsep}$HOME/.netrc\" "
+                  "in your shell profile, or the same key under \"env\" in "
+                  "~/.claude/settings.json; then rerun kb doctor"))
         ws = kbm.workspace_root(os.getcwd())
         if ws and not str(ws.resolve()).startswith(str(repo.root)):
             try:
@@ -2221,6 +2378,26 @@ def kb_git_hook(args):
     when the commit or the push touches it. Exit 1 blocks git."""
     repo = open_repo(args)
     if not kbm.kb_dir_of(repo.root):
+        return
+    if args.kind == "commit-msg":
+        status = kbm.staged_overview_status(repo.root)
+        if not status or status.startswith("A"):
+            return  # no overview change, or the commit that creates the KB
+        text = ""
+        if args.rest:
+            try:
+                text = Path(args.rest[0]).read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                text = ""
+        who = kbm.overview_trailer(text)
+        if not who or who not in _roster_humans(repo):
+            print(f"roundtable kb commit-msg: this commit changes kb/OVERVIEW.md, which "
+                  f"reaches every teammate's session. It needs a '{kbm.OVERVIEW_TRAILER}: "
+                  "<human>' trailer naming a human on the roster"
+                  + (f" ('{who}' is not one)" if who else "")
+                  + ". Record overview changes with `collab.py kb update "
+                  "--overview-approved-by <human> …`.", file=sys.stderr)
+            sys.exit(1)
         return
     if args.kind == "pre-commit":
         touched = kbm.staged_touches_kb(repo.root)
@@ -2469,7 +2646,13 @@ def main():
                    help="owner who said yes (required with owner-confirmed)")
     k.add_argument("--question", help="question id that carries the owner's yes")
     k.add_argument("--overview-approved-by", dest="overview_approved_by",
-                   help="human who approved the exact OVERVIEW.md text")
+                   help="roster human who approved the exact OVERVIEW.md text")
+    k.add_argument("--overview-approval-question", dest="overview_approval_question",
+                   help="answered question that carries that human's yes")
+    k.add_argument("--overview-approval-out-of-band", dest="overview_approval_out_of_band",
+                   action="store_true",
+                   help="the yes was given outside the team memory (in this session); "
+                        "an agent session may declare this only for its own human")
     k.add_argument("--secrets-file", dest="secrets_file", action="append", default=[])
     k = kb_sub.add_parser("confirm", help="ask the section owner 'Is this a permanent "
                                           "change?' once (non-blocking)", parents=[common])
@@ -2484,11 +2667,11 @@ def main():
     k = kb_sub.add_parser("doctor", help="OK/WARN/FAIL table of KB health", parents=[common])
     k.add_argument("--as", dest="as_name")
     k = kb_sub.add_parser("hooks", help="install/uninstall/status of the memory clone's "
-                                        "pre-commit and pre-push validator hooks",
+                                        "pre-commit, commit-msg and pre-push KB hooks",
                           parents=[common])
     k.add_argument("action", choices=["install", "uninstall", "status"])
     k = kb_sub.add_parser("git-hook", parents=[common])
-    k.add_argument("kind", choices=["pre-commit", "pre-push"])
+    k.add_argument("kind", choices=list(kbm.HOOK_KINDS))
     k.add_argument("rest", nargs="*")
 
     args = parser.parse_args()
