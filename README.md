@@ -138,8 +138,9 @@ python3 $C kb doctor           # OK/WARN/FAIL table of KB health
 ```
 
 To also block the team's real secret values (not only token shapes), point
-the validator at your local secret files. It reads values and never prints
-them:
+the validator at your local secret files. It reads only secret-named keys
+(tokens, passwords, keys, PATs; not usernames or URLs) and never prints the
+values:
 
 ```json
 { "env": { "ROUNDTABLE_KB_SECRETS_FILES": "/home/you/project/.env:/home/you/.netrc" } }

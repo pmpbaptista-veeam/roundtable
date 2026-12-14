@@ -519,10 +519,28 @@ INJECTION_PATTERNS = [
 _MIN_SECRET_LEN = 8
 
 
+# Only keys named like a secret are read from .env files: usernames, URLs,
+# hosts, ids and paths sit in the same files but are not secret, and a
+# username (often the human's own handle) appears in every `by:` line.
+_SECRET_KEY_RE = re.compile(r"(?i)(TOKEN|PASSWORD|PASSWD|PASS$|_PW$|PWD|SECRET|_KEY|^KEY|APIKEY|"
+                            r"_PAT$|^PAT$|CREDENTIAL|PRIVATE|AUTH|MFA|OTP$|SEED)")
+# variants such as GITLAB_TOKEN_OLD or ADO_PAT_SCALE are judged by their base name
+_VARIANT_RE = re.compile(r"(?i)(_OLD|_NEW|_SCALE|_PROD|_DEV|_TEST|_BACKUP|_\d+)+$")
+_NOT_SECRET_KEY_RE = re.compile(r"(?i)(_USER|_USERNAME|_LOGIN|_EMAIL|_URL|_URI|_HOST|_ID|_PATH|"
+                                r"_DIR|_FILE|_NAME|_ORG|_ENDPOINT|_REGION|_TYPE|_MODE)$")
+
+
+def secret_key(name: str) -> bool:
+    """Is this .env key one whose value must never appear in the KB?"""
+    name = _VARIANT_RE.sub("", name.strip()) or name.strip()
+    return bool(_SECRET_KEY_RE.search(name)) and not _NOT_SECRET_KEY_RE.search(name)
+
+
 def load_known_secrets(files) -> List[Tuple[str, str]]:
     """(label, value) pairs from .env-style and .netrc files. Labels name the
-    file and key, never the value. Values shorter than 8 characters, and
-    obvious placeholders, are skipped."""
+    file and key, never the value. Only secret-named keys (secret_key) are
+    read from .env files, and only `password` from .netrc; values shorter
+    than 8 characters, and obvious placeholders, are skipped."""
     out = []
     for name in files or []:
         path = Path(name).expanduser()
@@ -543,6 +561,8 @@ def load_known_secrets(files) -> List[Tuple[str, str]]:
             if line.startswith("export "):
                 line = line[7:]
             key, _, value = line.partition("=")
+            if not secret_key(key):
+                continue
             value = value.strip().strip("'\"")
             if value.lower() in ("true", "false", "none", "null"):
                 continue

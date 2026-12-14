@@ -381,6 +381,26 @@ class Validator(KbCase):
             self.assertEqual(self.problems()[0], 1)
         self.assertEqual(self.problems()[0], 0)
 
+    def test_only_secret_named_keys_are_known_secrets(self):
+        env = self.tmp / "team.env"
+        env.write_text("ORC_USERNAME=pedro.baptista\nSECRET_SERVER_USERNAME=svc-demo-runner\n"
+                       "EXECUTOR_VM_SA=svc-demo-runner\nJIRA_URL=https://jira.example\n"
+                       "GITLAB_TOKEN=glpat-abcdefgh12345\nORC_PASSWORD=hunter2hunter2\n"
+                       "ADO_PAT=abcdefghijklmnop\nANTHROPIC_API_KEY=sk-test-abcdefgh\n"
+                       "CP_MFA_SECRET_ID=123456789\n", encoding="utf-8")  # secret-scan: allow (dummy test values)
+        labels = sorted(l for l, _ in kbm.load_known_secrets([str(env)]))
+        self.assertEqual(labels, ["team.env:ADO_PAT", "team.env:ANTHROPIC_API_KEY",
+                                  "team.env:GITLAB_TOKEN", "team.env:ORC_PASSWORD"])
+        for key in ("ADO_PAT_SCALE", "EXECUTOR_VM_SA_PW", "DCC_MFA", "GITHUB_TOKEN_OLD",
+                    "CP_ADO_API_SECRET", "BROWSERSTACK_ACCESS_KEY"):
+            self.assertTrue(kbm.secret_key(key), key)
+        for key in ("BROWSERSTACK_USERNAME_OLD", "CP_MFA_SECRET_ID", "ADO_ORG_URL_SCALE",
+                    "CONFLUENCE_USER_EMAIL", "EXECUTOR_VM_SA", "CP_TENANT_NAME"):
+            self.assertFalse(kbm.secret_key(key), key)
+        self.init_kb()
+        self.add_fact(self.a, "conventions", "- runs as svc-demo-runner, by pedro.baptista")
+        self.assertEqual(self.run_cli(self.a, "kb", "validate", "--secrets-file", str(env)).code, 0)
+
     def test_netrc_password_is_a_known_secret(self):
         netrc = self.tmp / ".netrc"
         netrc.write_text("machine git.example login bot password hunter2hunter2\n",
