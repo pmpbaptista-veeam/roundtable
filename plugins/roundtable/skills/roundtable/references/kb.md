@@ -123,6 +123,11 @@ push to the same section, pulled in by a sync, is not mistaken for yours.
 Set `ROUNDTABLE_KB=0` in a session's `env` to keep the KB out of it (the CLI
 still works).
 
+A project with no agent of its own (a shared runbook, a suite no agent owns)
+can still read a team's KB: set `TEAM_MEMORY_REPO` to the team's clone and
+`ROUNDTABLE_AGENT=none`. Its sessions get the overview and the stop reminder,
+no inbox. KB writes from there need `--as <agent>`.
+
 ## CLI
 
 All under `collab.py kb` (`--repo` / `$TEAM_MEMORY_REPO` as usual):
@@ -137,7 +142,7 @@ All under `collab.py kb` (`--repo` / `$TEAM_MEMORY_REPO` as usual):
 | `confirm --as <agent> --section <s> --change "…" [--to <handle>] [--deadline …]` | Trigger 1, **ask once**: shows the section's changelog lines of the last 14 days; if a `[kb:<s>]` question is open, or was answered in the last 14 days, says so and asks nothing; if the owner is your own human, tells you to ask in the session; else files a non-blocking ask with the default "no change". |
 | `drift [--workspace <repo>]` | Files `kb.json` maps in that repo whose last commit is newer than their section's `last_verified`. |
 | `doctor [--as <agent>]` | OK/WARN/FAIL table: repo, kb/, identity, remote, validator, sizes, stale sections, uncommitted and unpushed KB work, git hooks, known-secret check, drift in the current repo. Exit 1 on FAIL. |
-| `hooks install\|uninstall\|status` | The clone's `pre-commit` and `pre-push` hooks that run the validator when a commit or push touches `kb/`. Never overwrites a hook that is not Roundtable's. Re-run `install` after a plugin update (`doctor` shows "stale"). |
+| `hooks install\|uninstall\|status` | The clone's `pre-commit` and `pre-push` hooks that run the validator when a commit or push touches `kb/`. Never overwrites a hook that is not Roundtable's. The hooks run the newest plugin version installed next to the one they were installed from, so plugin updates need no reinstall; hooks from v1.5.0/1.5.1 show as "stale" in `doctor` until you run `install` once. |
 
 ## Validator checks
 

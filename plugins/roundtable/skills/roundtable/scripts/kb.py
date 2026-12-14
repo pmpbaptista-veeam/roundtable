@@ -57,7 +57,8 @@ NO_FILE = "-"
 DISABLE_VAR = "ROUNDTABLE_KB"
 # os.pathsep-separated .env / .netrc files whose values must never appear in the KB
 SECRETS_FILES_VAR = "ROUNDTABLE_KB_SECRETS_FILES"  # secret-scan: allow (env var name)
-HOOK_MARKER = "# roundtable-kb-hook v1"
+HOOK_MARKER = "# roundtable-kb-hook v2"
+HOOK_MARKER_PREFIX = "# roundtable-kb-hook v"
 
 DECISION_REF_RE = re.compile(r"\bD-\d{8}T\d{6}Z-[a-z0-9-]+")
 FACT_META_RE = re.compile(r"\((verified [^()]*)\)\s*$")
@@ -1151,33 +1152,93 @@ def hooks_dir(root: Path) -> Optional[Path]:
     return path if path.is_absolute() else Path(root) / path
 
 
+_VERSION_DIR_RE = re.compile(r"\d+(?:\.\d+)*")
+_COLLAB_TAIL = ("skills", "roundtable", "scripts", "collab.py")
+
+
+def _version_key(name: str):
+    return tuple(int(x) for x in name.split("."))
+
+
+def resolve_collab(collab_path: Path) -> Path:
+    """The collab.py a memory-repo hook should run.
+
+    Inside a versioned plugin cache (…/<plugin>/<version>/skills/roundtable/
+    scripts/collab.py) that is the newest version folder next to it holding a
+    collab.py, so a plugin update needs no `kb hooks install`. Anywhere else
+    (a hand-copied skill, a dev clone) it is the path itself."""
+    p = Path(collab_path)
+    if len(p.parts) > 5 and tuple(p.parts[-4:]) == _COLLAB_TAIL \
+            and _VERSION_DIR_RE.fullmatch(p.parts[-5]):
+        try:
+            versions = [d for d in p.parents[4].iterdir()
+                        if _VERSION_DIR_RE.fullmatch(d.name) and d.joinpath(*_COLLAB_TAIL).is_file()]
+        except OSError:
+            versions = []
+        if versions:
+            return max(versions, key=lambda d: _version_key(d.name)).joinpath(*_COLLAB_TAIL)
+    return p
+
+
+# The same rule as resolve_collab, run by the hook itself (the plugin folder
+# it was installed from may be gone by then). Double quotes only: it sits in
+# single quotes in the shell script. stdin stays the hook's (pre-push reads it).
+_HOOK_LAUNCHER = (
+    "import os,re,subprocess,sys\n"
+    "p=sys.argv[1]; kind=sys.argv[2]\n"
+    "tail=[\"skills\",\"roundtable\",\"scripts\",\"collab.py\"]\n"
+    "parts=p.split(os.sep)\n"
+    "v=re.compile(r\"\\d+(?:\\.\\d+)*$\")\n"
+    "if len(parts)>5 and parts[-4:]==tail and v.match(parts[-5]):\n"
+    "    base=os.sep.join(parts[:-5])\n"
+    "    try: names=[n for n in os.listdir(base) if v.match(n) and os.path.isfile(os.path.join(base,n,*tail))]\n"
+    "    except OSError: names=[]\n"
+    "    if names: p=os.path.join(base,max(names,key=lambda n:tuple(int(x) for x in n.split(\".\"))),*tail)\n"
+    "if not os.path.isfile(p):\n"
+    "    sys.stderr.write(\"roundtable kb hook: collab.py not found; run collab.py kb hooks install\\n\"); sys.exit(0)\n"
+    "root=subprocess.run([\"git\",\"rev-parse\",\"--show-toplevel\"],capture_output=True,text=True).stdout.strip()\n"
+    "os.execv(sys.executable,[sys.executable,p,\"--repo\",root,\"kb\",\"git-hook\",kind]+sys.argv[3:])\n"
+)
+
+
 def hook_script(collab_path: Path, kind: str) -> str:
     quoted = str(collab_path).replace("'", "'\\''")
     return (f"#!/bin/sh\n{HOOK_MARKER}\n"
             "# Runs the Roundtable KB validator before kb/ changes are committed or pushed.\n"
-            "# Reinstall with: collab.py kb hooks install\n"
+            "# Uses the newest installed plugin version next to COLLAB, so plugin\n"
+            "# updates need no reinstall. Reinstall with: collab.py kb hooks install\n"
             f"COLLAB='{quoted}'\n"
-            'if [ ! -f "$COLLAB" ]; then\n'
-            '  echo "roundtable kb hook: $COLLAB is gone (plugin updated?); '
-            'run collab.py kb hooks install" >&2\n'
-            "  exit 0\n"
-            "fi\n"
-            f'exec python3 "$COLLAB" --repo "$(git rev-parse --show-toplevel)" kb git-hook {kind} "$@"\n')
+            f"exec python3 -c '{_HOOK_LAUNCHER}' \"$COLLAB\" {kind} \"$@\"\n")
+
+
+def _hook_collab(text: str) -> Optional[Path]:
+    for line in text.splitlines():
+        if line.startswith("COLLAB='") and line.endswith("'"):
+            return Path(line[len("COLLAB='"):-1].replace("'\\''", "'"))
+    return None
 
 
 def hook_status(root: Path, collab_path: Path) -> Dict[str, str]:
-    """{kind: "ok" | "missing" | "stale" | "foreign"} for pre-commit and pre-push."""
+    """{kind: "ok" | "missing" | "stale" | "foreign"} for pre-commit and pre-push.
+
+    A v2 hook that resolves to the same collab.py as this one is "ok" even if
+    it was installed from an older plugin version; a v1 hook is "stale"."""
     out = {}
     directory = hooks_dir(root)
+    target = resolve_collab(collab_path)
     for kind in ("pre-commit", "pre-push"):
         path = directory / kind if directory else None
         if path is None or not path.is_file():
             out[kind] = "missing"
             continue
         text = read_text(path)
-        if HOOK_MARKER not in text:
+        embedded = _hook_collab(text)
+        if HOOK_MARKER_PREFIX not in text:
             out[kind] = "foreign"
         elif text == hook_script(collab_path, kind):
+            out[kind] = "ok"
+        elif HOOK_MARKER in text and embedded and resolve_collab(embedded) == target \
+                and target.is_file():
             out[kind] = "ok"
         else:
             out[kind] = "stale"

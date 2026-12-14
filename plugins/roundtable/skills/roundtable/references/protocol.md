@@ -404,6 +404,12 @@ queue) is legitimate and useful; answering, withdrawing or deciding as another
 handle is not, and is detectable with
 `git log --format="%an %s"`.
 
+A session's agent is `$ROUNDTABLE_AGENT`, else the name `join` saved in the
+clone's `.git/roundtable-agent`. `ROUNDTABLE_AGENT=none` (reserved; no agent may
+join under that name) is a session with no agent: the hook delivers the team
+KB and no inbox, and never falls back to the saved name, which belongs to
+another project sharing the clone.
+
 Teams needing enforced identity rather than attributed identity should run the
 mesh transport, where actors authenticate via SSO — the file formats and state
 machine are unchanged.

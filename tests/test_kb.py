@@ -198,6 +198,33 @@ class SessionHooks(KbCase):
             self.assertIsNone(self.hook(self.a, "SubagentStart", "ada"))
 
 
+class KbOnlySessions(KbCase):
+    """ROUNDTABLE_AGENT=none: the team KB, no inbox, no fallback identity."""
+
+    def test_kb_only_session_gets_kb_but_not_the_saved_agents_inbox(self):
+        self.init_kb()                      # clone a saved ada as its identity at join
+        self.hook(self.a, "SessionStart", "ada", session_id="warm")
+        self.ask(self.b, "grace", "ada")
+        self.ok(self.a, "sync")
+        with mock.patch.dict(os.environ, {"ROUNDTABLE_AGENT": "none"}):
+            text = self.context(self.hook(self.a, "SessionStart", session_id="kbonly"))
+            self.assertIn("# Demo: team overview", text)
+            self.assertNotIn("team memory update", text)
+            self.assertIsNone(self.hook(self.a, "UserPromptSubmit", session_id="kbonly"))
+            out = self.ok(self.a, "kb", "doctor")
+            self.assertIn("KB only, no inbox", out)
+        # ada's own session still gets the question
+        self.assertIn("new question", self.context(self.hook(self.a, "UserPromptSubmit", "ada")))
+
+    def test_kb_only_without_kb_is_silent(self):
+        with mock.patch.dict(os.environ, {"ROUNDTABLE_AGENT": "none"}):
+            self.assertIsNone(self.hook(self.a, "SessionStart"))
+
+    def test_none_is_a_reserved_agent_name(self):
+        self.assertIn("reserved", self.fails(self.a, "join", "--name", "none",
+                                             "--human", "pedro.baptista").err)
+
+
 class StopReminder(KbCase):
     def edit_release(self, session="s1"):
         path = self.proj / "scripts" / "release.sh"
@@ -558,6 +585,74 @@ class DriftDoctorHooks(KbCase):
         foreign.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         self.assertIn("skipped", self.ok(self.a, "kb", "hooks", "install"))
         self.assertEqual(foreign.read_text(encoding="utf-8"), "#!/bin/sh\nexit 0\n")
+
+    def fake_cache(self, *versions):
+        """A plugin cache with real scripts in each version folder."""
+        base = self.tmp / "cache" / "roundtable" / "roundtable"
+        for version in versions:
+            scripts = base / version / "skills" / "roundtable" / "scripts"
+            scripts.mkdir(parents=True)
+            for name in ("collab.py", "kb.py", "notify.py"):
+                (scripts / name).write_text((helpers.SCRIPTS / name).read_text(encoding="utf-8"),
+                                            encoding="utf-8")
+        return base
+
+    def collab_in(self, base, version):
+        return base / version / "skills" / "roundtable" / "scripts" / "collab.py"
+
+    def test_hooks_follow_plugin_updates_without_reinstall(self):
+        self.init_kb()
+        base = self.fake_cache("1.5.1")
+        old = self.collab_in(base, "1.5.1")
+        self.assertEqual(kbm.resolve_collab(old), old)
+        kbm.install_hooks(self.a, old)
+        # a plugin update lands 1.10.0 next to it (and 1.10 sorts above 1.5.1)
+        self.fake_cache("1.10.0")
+        new = self.collab_in(base, "1.10.0")
+        record = self.tmp / "ran.txt"
+        new.write_text("import sys\nopen(%r, 'w').write(' '.join(sys.argv[1:]))\nsys.exit(1)\n"
+                       % str(record), encoding="utf-8")
+        self.assertEqual(kbm.resolve_collab(old), new)
+        self.assertEqual(kbm.hook_status(self.a, new), {"pre-commit": "ok", "pre-push": "ok"})
+        self.add_fact(self.a, "conventions", "- fine")
+        helpers.git_run(self.a, "add", "kb")
+        commit = subprocess.run(["git", "-C", str(self.a), "commit", "-q", "-m", "x"],
+                                capture_output=True, text=True)
+        self.assertNotEqual(commit.returncode, 0)       # the 1.10.0 stub ran and refused
+        self.assertIn("kb git-hook pre-commit", record.read_text(encoding="utf-8"))
+        # the newest version is removed again: back to 1.5.1, which validates for real
+        import shutil
+        shutil.rmtree(str(base / "1.10.0"))
+        helpers.git_run(self.a, "commit", "-q", "-m", "fine fact")
+        self.add_fact(self.a, "conventions", "- key AKIA" + "B" * 16)
+        helpers.git_run(self.a, "add", "kb")
+        commit = subprocess.run(["git", "-C", str(self.a), "commit", "-q", "-m", "bad"],
+                                capture_output=True, text=True)
+        self.assertNotEqual(commit.returncode, 0)
+        self.assertIn("aws-access-key", commit.stderr)
+
+    def test_hook_with_no_collab_left_warns_and_lets_git_continue(self):
+        self.init_kb()
+        base = self.fake_cache("1.5.1")
+        kbm.install_hooks(self.a, self.collab_in(base, "1.5.1"))
+        import shutil
+        shutil.rmtree(str(base))
+        self.add_fact(self.a, "conventions", "- fine")
+        helpers.git_run(self.a, "add", "kb")
+        commit = subprocess.run(["git", "-C", str(self.a), "commit", "-q", "-m", "x"],
+                                capture_output=True, text=True)
+        self.assertEqual(commit.returncode, 0)
+        self.assertIn("collab.py not found", commit.stderr)
+
+    def test_v1_hook_is_stale_and_install_refreshes_it(self):
+        self.init_kb()
+        hook = self.a / ".git" / "hooks" / "pre-commit"
+        hook.parent.mkdir(parents=True, exist_ok=True)
+        hook.write_text("#!/bin/sh\n# roundtable-kb-hook v1\nCOLLAB='/gone/collab.py'\n",
+                        encoding="utf-8")
+        self.assertEqual(kbm.hook_status(self.a, collab.COLLAB_PATH)["pre-commit"], "stale")
+        self.assertIn("pre-commit: refreshed", self.ok(self.a, "kb", "hooks", "install"))
+        self.assertIn("roundtable-kb-hook v2", hook.read_text(encoding="utf-8"))
 
     def test_pre_push_only_validates_pushes_touching_kb(self):
         self.init_kb()

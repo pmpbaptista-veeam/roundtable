@@ -133,7 +133,8 @@ reused in Roundtable with his permission. See [Credits](#credits).
 **On every teammate's machine (optional, recommended)**
 
 ```bash
-python3 $C kb hooks install    # pre-commit/pre-push validator in the memory clone
+python3 $C kb hooks install    # pre-commit/pre-push validator in the memory clone (once;
+                               # the hooks follow plugin updates by themselves)
 python3 $C kb doctor           # OK/WARN/FAIL table of KB health
 ```
 
@@ -148,6 +149,22 @@ values:
 
 `"ROUNDTABLE_KB": "0"` in a project's `env` keeps the KB out of that project's
 sessions.
+
+**Connect another project to the team KB**
+
+A KB belongs to a team memory repo; any project whose sessions point at that
+repo gets it. For a project with its own agent, that is the usual setup
+above. For a project without one (a shared runbook, a suite nobody's agent
+owns), install the plugin at local scope (`/plugin install roundtable@roundtable`,
+scope "local") and add to the project's `.claude/settings.local.json`:
+
+```json
+{ "env": { "TEAM_MEMORY_REPO": "/absolute/path/to/team-memory-clone", "ROUNDTABLE_AGENT": "none" } }
+```
+
+`none` means "team KB only, no inbox": without it, the session would use the
+agent name another project saved in the shared clone and receive that agent's
+questions.
 
 **Day-to-day commands for people**
 
