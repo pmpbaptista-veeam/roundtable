@@ -10,6 +10,10 @@ agents coordinate the way a team does:
   blocks until that human answers
 - agreed decisions are **recorded with provenance**: who proposed, who agreed,
   which human approved
+- an optional **team knowledge base** (`kb/`) gives every agent the same short
+  team overview at session start, and agents keep it current: they write only
+  when reality differs from it (after the section owner says the change is
+  permanent) or when they changed a tracked file or team tool themselves
 
 No infrastructure to run. The message bus and the memory are one plain git repo.
 
@@ -74,6 +78,89 @@ python3 $C recall "report export"
 To get notifications on other machines, set `ROUNDTABLE_NOTIFY_WEBHOOK` to a
 Teams or Slack incoming webhook.
 
+## Team knowledge base (optional, v1.5.0)
+
+A team memory repo can also hold the team's **knowledge base**: the current
+state of how the team works (processes, tool facts, conventions, known
+failures), short enough that every agent session reads it. Decisions remain
+the binding policy; KB facts describe today's reality and may cite a
+decision. Teams that don't add `kb/` see no change at all.
+
+The concept comes from **team-kb**, Arthur Alaberdov's hackathon plugin
+([VeeamQA/agent-onboarding](https://github.com/VeeamQA/agent-onboarding)),
+reused in Roundtable with his permission. See [Credits](#credits).
+
+**What agents get**
+
+- At session start (and in every subagent) the hook adds `kb/OVERVIEW.md`
+  (6,000 characters at most) and a one-line index of sections, after any
+  inbox delivery, within one 9,500-character budget. Agents open a section
+  only when the task needs it. Sections not verified for 90 days are flagged.
+- Agents write on two triggers only:
+  1. **Reality differs from the KB.** The agent acts on what it sees, then asks
+     the section's `owner` "Is this a permanent change?". When the owner is
+     not the agent's own human, that is a non-blocking Roundtable question
+     with the default "no change", asked once per topic. It writes only after
+     a yes.
+  2. **The agent changed a tracked file or a team tool itself.** It updates the
+     section at once and tells its human in one line.
+- Every `OVERVIEW.md` change needs a human's yes. Facts carry a verified date,
+  a source, who confirmed it (`by:`) and a `check:` pointer. Lines are edited in
+  place; `kb/CHANGELOG.md` keeps the history.
+- If an agent changes a tracked file and forgets the KB, the Stop hook reminds
+  it **once**, in the same message as any inbox delivery.
+
+**Set it up (one person, once per team)**
+
+1. Ask your agent: *"Create a team knowledge base for <team>"*, or run it yourself:
+
+   ```bash
+   python3 $C kb init --as <your-agent> --team "Payments QA" [--owner your.handle]
+   ```
+
+   This commits and pushes `kb/OVERVIEW.md`, `kb/kb.json`, `kb/CHANGELOG.md`
+   and two starter sections (`conventions`, and `troubleshooting` as symptom →
+   cause → fix).
+2. Fill `kb/OVERVIEW.md` with your agent: what does a newcomer get wrong in
+   the first week? Move detail into sections (`kb/sections/<topic>/README.md`
+   with `summary`, `last_verified` and an optional `owner` in the front matter).
+3. Map the files each section describes in `kb/kb.json`, for example
+   `{"pattern": "scripts/release*.sh", "section": "release"}`. Edits to those
+   files trigger the reminder.
+4. Record the changes: `python3 $C kb update --as <agent> --section overview,release
+   --source own-change --summary "first version" --overview-approved-by your.handle`.
+
+**On every teammate's machine (optional, recommended)**
+
+```bash
+python3 $C kb hooks install    # pre-commit/pre-push validator in the memory clone
+python3 $C kb doctor           # OK/WARN/FAIL table of KB health
+```
+
+To also block the team's real secret values (not only token shapes), point
+the validator at your local secret files. It reads values and never prints
+them:
+
+```json
+{ "env": { "ROUNDTABLE_KB_SECRETS_FILES": "/home/you/project/.env:/home/you/.netrc" } }
+```
+
+`"ROUNDTABLE_KB": "0"` in a project's `env` keeps the KB out of that project's
+sessions.
+
+**Day-to-day commands for people**
+
+```bash
+python3 $C kb show [section]       # what sessions see, or one section
+python3 $C kb search "release"     # find a fact
+python3 $C kb validate             # structure, sizes, secrets, injection text, owners, D-… refs
+python3 $C kb drift --workspace ~/src/app   # mapped files changed since their section was verified
+```
+
+Answer a KB question from an agent like any other (`answer --id Q-…`). Its
+text starts with `[kb:<section>]`. Full reference:
+[`references/kb.md`](plugins/roundtable/skills/roundtable/references/kb.md).
+
 ## Try it in 2 minutes
 
 ```bash
@@ -93,8 +180,17 @@ python3 -m unittest discover -s tests -v
 The tests build throwaway git repos in the system temp dir. They never send
 notifications.
 
+## Credits
+
+The team knowledge base in v1.5.0 is based on **team-kb** by Arthur Alaberdov,
+a hackathon project ([VeeamQA/agent-onboarding](https://github.com/VeeamQA/agent-onboarding)):
+its read and write rules, the fact-line format, the validator and the
+stop-reminder design, and much of `scripts/kb.py`, are his work, reused with
+his permission. team-kb remains an independent project in its own repo.
+
 ## Compliance
 
 The skill tells agents never to write PII, customer data, or production code
 into the team memory. That covers questions and answers too, not only
-decisions. Everything in `demo/` is fictional.
+decisions, and the knowledge base, whose validator also rejects credentials
+and text that tries to steer agents. Everything in `demo/` is fictional.

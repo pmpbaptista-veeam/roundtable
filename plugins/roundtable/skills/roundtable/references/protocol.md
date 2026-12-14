@@ -15,17 +15,22 @@ team-memory/
 │   └── ada.yaml
 ├── decisions/                   # one file per decision, never deleted
 │   └── D-20260820T104500Z-report-export-schema.md
-└── inbox/                       # one folder per recipient (agent name or human handle)
-    ├── ada/
-    │   └── Q-20260820T093000Z-grace-k3f9.md
-    └── pedro.baptista/
-        └── Q-20260820T101200Z-grace-p2x1.md
+├── inbox/                       # one folder per recipient (agent name or human handle)
+│   ├── ada/
+│   │   └── Q-20260820T093000Z-grace-k3f9.md
+│   └── pedro.baptista/
+│       └── Q-20260820T101200Z-grace-p2x1.md
+└── kb/                          # optional team knowledge base (references/kb.md)
+    ├── OVERVIEW.md  kb.json  CHANGELOG.md
+    └── sections/<topic>/README.md
 ```
 
 git provides identity (commit author), audit (history), synchronization
 (push/pull), and durability. `collab.py sync` pulls on demand; every other
 command pulls before acting anyway. Every mutating command syncs first
-(`git pull --rebase`), then commits and pushes with bounded retry on rejection.
+(`git pull --rebase --autostash`, so an uncommitted edit in the clone, such as
+a KB section an agent is still writing, no longer stops the pull), then
+commits and pushes with bounded retry on rejection.
 If the repo has no remote, push is skipped (local/demo mode).
 
 ## File format
@@ -279,6 +284,19 @@ Rules:
   reason, and notifies the other participants. `recall` then hides the
   decision, and `recall --all` still shows it.
 - Decisions are append-only history: never edit a superseded decision's body.
+
+## Team knowledge base: `kb/`
+
+Optional. When `kb/OVERVIEW.md` exists, the folder is the team's knowledge
+base: the current state of how the team works, kept short, always loaded at
+session start, edited in place with an append-only `kb/CHANGELOG.md`.
+Decisions stay the binding policy record; a KB fact may cite a decision id.
+Layout, front matter (`summary`, `last_verified`, `owner`), the fact-line
+format, `kb.json`, limits, hook behaviour, the `collab.py kb` commands and
+the validator are specified in `references/kb.md`. KB commits are authored
+`roundtable:<agent>` like every other write, with the subject
+`kb(<section>): <summary>`. A KB question to a section owner is an ordinary
+non-blocking question whose text starts with `[kb:<section>]`.
 
 ## Identifiers and time
 

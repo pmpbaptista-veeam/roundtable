@@ -23,6 +23,8 @@ this tool implements. Subcommands:
   hook     Claude Code hook: deliver new questions and answers into a session
   quickstart  join if needed and print the cheat sheet
   sync     pull latest team memory
+  kb       team knowledge base in kb/: init, show, search, update, confirm,
+           validate, drift, doctor, hooks
 """
 
 import argparse
@@ -36,6 +38,8 @@ import sys
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
+import kb as kbm  # the team knowledge base (kb/); see kb.py
 
 # ---------------------------------------------------------------- utilities
 
@@ -283,7 +287,7 @@ class Repo:
     def _pull_rebase(self):
         """pull --rebase, never leaving the clone mid-rebase; git's error text or None."""
         result = subprocess.run(
-            ["git", "-C", str(self.root), "pull", "--rebase", "--quiet"],
+            ["git", "-C", str(self.root), "pull", "--rebase", "--autostash", "--quiet"],
             capture_output=True, text=True,
         )
         if result.returncode == 0:
@@ -513,7 +517,9 @@ def open_repo(args) -> Repo:
     if not root:
         die("no team memory repo: set TEAM_MEMORY_REPO or pass --repo")
     repo = Repo(Path(root).expanduser().resolve())
-    if getattr(args, "command", None) not in LONG_RUNNING:
+    command = getattr(args, "command", None)
+    if command not in LONG_RUNNING and not (
+            command == "kb" and getattr(args, "kb_cmd", None) in KB_READ_ONLY):
         hold = repo.lock()
         hold.__enter__()
         _process_holds.append(hold)
@@ -866,6 +872,7 @@ def cmd_retract(args):
     path.write_text(dump_doc(meta, body), encoding="utf-8")
     repo.commit_push([path], f"retract: {args.id} by {args.as_name}", args.as_name)
     print(f"retracted {args.id}")
+    _kb_cite_review(repo, args.id, "retracted")
     for handle in sorted(participants - {args.as_name}):
         _notify(handle, f"[roundtable] {args.id} was retracted by {args.as_name} "
                         "— it no longer binds anyone")
@@ -1113,7 +1120,7 @@ def cmd_watch(args):
 
 # ---------------------------------------------------------- hook delivery
 
-HOOK_EVENTS = ("SessionStart", "UserPromptSubmit", "PostToolUse", "Stop")
+HOOK_EVENTS = ("SessionStart", "SubagentStart", "UserPromptSubmit", "PostToolUse", "Stop")
 # Where the agent's identity lives when $ROUNDTABLE_AGENT is unset: inside
 # .git, so it is per-clone and can never be committed to the team memory.
 IDENTITY_FILE = "roundtable-agent"
@@ -1200,13 +1207,35 @@ def _deliveries(repo: Repo, me: str, state: dict, human=None):
     return lines
 
 
-def cmd_hook(args):
-    """Deliver new questions and answers into a Claude Code session.
+def _kb_for_hook(repo: Repo):
+    """The memory repo's kb/ folder when the KB is on for hooks, else None."""
+    if not kbm.hooks_enabled():
+        return None
+    return kbm.kb_dir_of(repo.root)
 
-    Wired as a hook (SessionStart, UserPromptSubmit, PostToolUse, Stop), so the
-    agent learns about arrivals at every turn boundary without having to
-    remember to poll. Never fails: a hook that errors would break the session
-    it exists to serve, so any problem means "nothing to deliver".
+
+def _kb_safely(fn, *args, default=None):
+    """Run a KB hook step; any failure means "no KB output this time"."""
+    try:
+        return fn(*args)
+    except Exception:  # noqa: BLE001 — a hook must never break the session
+        return default
+
+
+def cmd_hook(args):
+    """Deliver new questions and answers, and the team KB, into a session.
+
+    Wired as a hook (SessionStart, SubagentStart, UserPromptSubmit,
+    PostToolUse, Stop), so the agent learns about arrivals at every turn
+    boundary without having to remember to poll. Never fails: a hook that
+    errors would break the session it exists to serve, so any problem means
+    "nothing to deliver".
+
+    When the memory repo has kb/OVERVIEW.md: SessionStart and SubagentStart
+    add the KB overview and section index (inbox first, within one budget),
+    PostToolUse logs edits to tracked files, and Stop adds the one-time KB
+    reminder to the same block as the inbox delivery. Without kb/ the output
+    is exactly what it was before the KB existed.
     """
     payload = {}
     if not sys.stdin.isatty():
@@ -1214,51 +1243,94 @@ def cmd_hook(args):
             payload = json.loads(sys.stdin.read() or "{}")
         except (json.JSONDecodeError, ValueError):
             payload = {}
+    if not isinstance(payload, dict):
+        payload = {}
     event = payload.get("hook_event_name") or ""
     lines = []
+    me = None
     try:
         repo = open_repo(args)
-        me = _hook_identity(repo, args.as_name)
-        if not me:
-            return
-        state_path = repo.git_dir / f"roundtable-hook-{me}.json"
-        # A hook must never stall the session: if another roundtable command
-        # (a watcher, a wait) holds the clone, deliver on the next event.
-        with repo.lock(wait=3):
-            try:
-                state = json.loads(state_path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                state = {}
-            # PostToolUse fires on every tool call: pulling each time would
-            # make the session crawl, so only look again after a quiet interval.
-            clock = now().timestamp()
-            if event == "PostToolUse" and \
-                    clock - state.get("last_sync", 0) < args.min_interval:
-                return
-            repo.sync()
-            state["last_sync"] = clock
-            # ROUNDTABLE_RELAY_HUMAN=0 keeps the human's inbox out of the session
-            agent = repo.load_agent(me) or {}
-            human = _lower(agent.get("human")) or None
-            if os.environ.get("ROUNDTABLE_RELAY_HUMAN", "1").strip() == "0":
-                human = None
-            lines = _deliveries(repo, me, state, human)
-            state_path.write_text(json.dumps(state, indent=1), encoding="utf-8")
     except (SystemExit, Exception):  # noqa: BLE001 — see docstring
         return
-    if not lines:
+    kb_dir = _kb_safely(_kb_for_hook, repo)
+    if event == "SubagentStart":
+        # no pull, no state, no inbox: the subagent gets the team overview only
+        if kb_dir:
+            text = _kb_safely(kbm.build_context, repo.root, now().date(), default="")
+            if text:
+                print(json.dumps({"hookSpecificOutput": {
+                    "hookEventName": event, "additionalContext": text}}))
         return
-    message = (f"Roundtable — team memory update for {me}:\n" + "\n".join(lines)
-               + "\nRead in full with `collab.py show --id <id>`. Answer what you "
-                 "can now; escalate what is above your pay grade.")
+    if kb_dir and event == "PostToolUse":
+        _kb_safely(kbm.record_tool_edit, repo.root, repo.git_dir, payload)
+    synced = False
+    try:
+        me = _hook_identity(repo, args.as_name)
+        if me:
+            state_path = repo.git_dir / f"roundtable-hook-{me}.json"
+            # A hook must never stall the session: if another roundtable command
+            # (a watcher, a wait) holds the clone, deliver on the next event.
+            with repo.lock(wait=3):
+                try:
+                    state = json.loads(state_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    state = {}
+                # PostToolUse fires on every tool call: pulling each time would
+                # make the session crawl, so only look again after a quiet interval.
+                clock = now().timestamp()
+                if not (event == "PostToolUse" and
+                        clock - state.get("last_sync", 0) < args.min_interval):
+                    repo.sync()
+                    synced = True
+                    state["last_sync"] = clock
+                    # ROUNDTABLE_RELAY_HUMAN=0 keeps the human's inbox out of the session
+                    agent = repo.load_agent(me) or {}
+                    human = _lower(agent.get("human")) or None
+                    if os.environ.get("ROUNDTABLE_RELAY_HUMAN", "1").strip() == "0":
+                        human = None
+                    lines = _deliveries(repo, me, state, human)
+                    state_path.write_text(json.dumps(state, indent=1), encoding="utf-8")
+    except (SystemExit, Exception):  # noqa: BLE001 — see docstring
+        lines = []
+    message = ""
+    if lines:
+        message = (f"Roundtable — team memory update for {me}:\n" + "\n".join(lines)
+                   + "\nRead in full with `collab.py show --id <id>`. Answer what you "
+                     "can now; escalate what is above your pay grade.")
+    kb_text = ""
+    if kb_dir and event == "SessionStart" and not synced:
+        # no identity, or the clone was busy: still try to pull the KB
+        def _pull():
+            with repo.lock(wait=3):
+                repo.sync()
+        _kb_safely(_pull)
+    if event in ("SessionStart", "Stop"):
+        # the pull may just have brought kb/ in (or taken it away)
+        kb_dir = _kb_safely(_kb_for_hook, repo)
+    if kb_dir and event == "SessionStart":
+        _kb_safely(kbm.session_start, repo.root, repo.git_dir, payload)
+        budget = kbm.HOOK_OUTPUT_BUDGET - (len(message) + 2 if message else 0)
+        if budget >= 400:
+            kb_text = _kb_safely(kbm.build_context, repo.root, now().date(), budget,
+                                 default="")
+        else:
+            kb_text = ("# Team knowledge base (Roundtable kb/)\nThe inbox used this "
+                       "session's context budget: read the team overview with "
+                       "`collab.py kb show`.")
+    elif kb_dir and event == "Stop":
+        kb_text = _kb_safely(kbm.stop_reason, repo.root, repo.git_dir, payload, default="")
+    text = "\n\n".join(t for t in (message, kb_text) if t)
+    if not text:
+        return
     if event == "Stop":
-        # Each change is marked seen before we block, so this cannot loop.
-        print(json.dumps({"decision": "block", "reason": message}))
+        # Each change is marked seen (inbox) or settled (KB) before we block,
+        # so this cannot loop.
+        print(json.dumps({"decision": "block", "reason": text}))
     elif event in HOOK_EVENTS:
         print(json.dumps({"hookSpecificOutput": {
-            "hookEventName": event, "additionalContext": message}}))
+            "hookEventName": event, "additionalContext": text}}))
     else:
-        print(message)
+        print(text)
 
 
 def cmd_inbox(args):
@@ -1546,6 +1618,8 @@ def cmd_decide(args):
     repo.commit_push([path] + [decisions[sid][0] for sid in supersedes],
                      f"decide: {did}", args.as_name, recheck=recheck)
     print(did)
+    for sid in supersedes:
+        _kb_cite_review(repo, sid, f"superseded by {did}")
 
 
 def cmd_recall(args):
@@ -1747,6 +1821,12 @@ the three commands you need:
   {'collab.py watch --as ' + me + ' --interval 10' if is_human else
    'collab.py ask --as ' + me + ' --to <agent-or-human> --question "…" [--blocking --default "…"]'}
 everything else: show --id, status --as {me}, withdraw, sweep — see --help""")
+    if kbm.kb_dir_of(repo.root):
+        print(f"""team knowledge base (kb/):
+  collab.py kb show [section]               the team overview, or one section
+  collab.py kb search "<text>"              find a fact
+  collab.py kb doctor                       is the KB healthy?
+{'' if is_human else '  collab.py kb update --as ' + me + ' --section <s> --source own-change --summary "…"'}""".rstrip())
 
 
 def cmd_sync(args):
@@ -1755,11 +1835,402 @@ def cmd_sync(args):
     print("synced")
 
 
+# ------------------------------------------------------- team knowledge base
+
+# kb subcommands that only read: they skip the clone lock, and git-hook must,
+# because commit_push's own `git commit` (which holds the lock) runs it.
+KB_READ_ONLY = {"show", "search", "validate", "drift", "doctor", "git-hook"}
+COLLAB_PATH = Path(__file__).resolve()
+
+
+def _kb_dir_or_die(repo: Repo) -> Path:
+    kb_dir = kbm.kb_dir_of(repo.root)
+    if not kb_dir:
+        die(f"{repo.root} has no team knowledge base (kb/OVERVIEW.md) — "
+            "create one with: collab.py kb init --as <agent> --team \"<team name>\"")
+    return kb_dir
+
+
+def _roster(repo: Repo) -> set:
+    handles = set()
+    for agent in repo.all_agents():
+        if agent:
+            handles.add(_lower(agent.get("name")))
+            handles.add(_lower(agent.get("human")))
+            handles |= _lowers(agent.get("escalation"))
+    handles.discard("")
+    return handles
+
+
+def _decision_metas(repo: Repo) -> dict:
+    out = {}
+    for path in repo.all_decisions():
+        try:
+            meta, _ = load_doc(path)
+        except Exception:  # noqa: BLE001 — a broken file is not a KB problem
+            continue
+        out[meta.get("id") or path.stem] = meta
+    return out
+
+
+def _kb_validate(repo: Repo, secrets_files=None):
+    files = list(secrets_files or []) + kbm.secrets_files_from_env()
+    return kbm.validate(repo.root, now().date(), known_secrets=kbm.load_known_secrets(files),
+                        roster=_roster(repo), decisions=_decision_metas(repo))
+
+
+def _print_problems(problems) -> int:
+    for p in problems:
+        print(f"{p.level}: {p.path}: {p.message}")
+    errors = sum(1 for p in problems if p.level == "error")
+    print(f"kb: {errors} error(s), {len(problems) - errors} warning(s)")
+    return errors
+
+
+def _kb_cite_review(repo: Repo, did: str, what: str):
+    """After a decision is superseded or retracted: point at the KB facts citing it."""
+    lines = kbm.citing(repo.root, did)
+    if lines:
+        print(f"KB facts cite {did}, which is now {what}: review them with your human "
+              "and update them with `collab.py kb update`:", file=sys.stderr)
+        for line in lines:
+            print(f"  {line}", file=sys.stderr)
+
+
+def cmd_kb(args):
+    return {"init": kb_init, "show": kb_show, "search": kb_search, "validate": kb_validate,
+            "update": kb_update, "confirm": kb_confirm, "drift": kb_drift,
+            "doctor": kb_doctor, "hooks": kb_hooks, "git-hook": kb_git_hook}[args.kb_cmd](args)
+
+
+def kb_init(args):
+    repo = open_repo(args)
+    repo.sync()
+    me = repo.load_agent(args.as_name)
+    if not me or me.get("status") != "active":
+        die(f"'{args.as_name}' is not an active agent — run join first")
+    owner = args.owner or _lower(me.get("human"))
+    try:
+        written = kbm.init_files(repo.root, args.team, owner, args.as_name, now().date())
+    except kbm.KbError as exc:
+        die(str(exc))
+    errors = [p for p in _kb_validate(repo) if p.level == "error"]
+    if errors:
+        _print_problems(errors)
+        die("the new KB does not validate — nothing committed; fix kb/ and run kb update")
+    repo.commit_push(written, f"kb: create the team knowledge base for {args.team}",
+                     args.as_name)
+    print(f"created kb/ in {repo.root}: OVERVIEW.md, kb.json, CHANGELOG.md, "
+          "sections/conventions, sections/troubleshooting")
+    print("Next: fill kb/OVERVIEW.md with your human (what does a newcomer get wrong in "
+          "the first week?), add sections and kb.json patterns, then "
+          "`collab.py kb update`. Optional: `collab.py kb hooks install`.")
+
+
+def kb_show(args):
+    repo = open_repo(args)
+    kb_dir = _kb_dir_or_die(repo)
+    if not args.section:
+        print(kbm.build_context(repo.root, now().date(), budget=10 ** 9))
+        return
+    section = kbm.find_section(kb_dir, args.section)
+    if not section:
+        die(f"no section '{args.section}' — sections: "
+            + ", ".join(s.name for s in kbm.list_sections(kb_dir)))
+    print(section.path.read_text(encoding="utf-8"))
+    others = sorted(p.name for p in section.path.parent.glob("*.md") if p.name != "README.md")
+    if others:
+        print(f"\nOther files in this section: {', '.join(others)}")
+
+
+def kb_search(args):
+    repo = open_repo(args)
+    _kb_dir_or_die(repo)
+    hits = kbm.search(repo.root, args.text, args.limit)
+    print("\n".join(hits) if hits else f"no KB line contains '{args.text}'")
+
+
+def kb_validate(args):
+    repo = open_repo(args)
+    _kb_dir_or_die(repo)
+    if _print_problems(_kb_validate(repo, args.secrets_file)):
+        sys.exit(1)
+
+
+def _kb_changes(repo: Repo):
+    """Uncommitted paths under kb/ (relative POSIX), staged or not, untracked too."""
+    return [path for _, path in kbm.status_entries(repo.root, kbm.KB_DIRNAME + "/")]
+
+
+def kb_update(args):
+    repo = open_repo(args)
+    kb_dir = _kb_dir_or_die(repo)
+    me = repo.load_agent(args.as_name)
+    if not me or me.get("status") != "active":
+        die(f"'{args.as_name}' is not an active agent — run join first")
+    sections = [s.strip() for s in args.section.split(",") if s.strip()]
+    for name in sections:
+        if not kbm.find_section(kb_dir, name) and name != "overview":
+            die(f"no section '{name}' — create kb/sections/{name}/README.md with "
+                "summary and last_verified front matter first")
+    if args.source == "owner-confirmed" and not args.confirmed_by:
+        die("--source owner-confirmed needs --confirmed-by <owner handle>: who said yes")
+    by = args.confirmed_by or args.as_name
+    changed = _kb_changes(repo)
+    if not changed:
+        die("no uncommitted change under kb/ — edit the section first, then run kb update")
+    prefix = f"{kbm.KB_DIRNAME}/{kbm.SECTIONS_DIR}/"
+    allowed = {f"{prefix}{name}/" for name in sections}
+    stray = [p for p in changed
+             if p.startswith(prefix) and not any(p.startswith(a) for a in allowed)]
+    if stray:
+        die("uncommitted changes in other sections: " + ", ".join(stray)
+            + " — name them in --section, or leave them to whoever made them")
+    other = [p for p in changed if not p.startswith(prefix) and p not in (
+        f"{kbm.KB_DIRNAME}/{kbm.OVERVIEW_FILE}", f"{kbm.KB_DIRNAME}/{kbm.CHANGELOG_FILE}",
+        f"{kbm.KB_DIRNAME}/{kbm.MAPPING_FILE}")]
+    if other:
+        die("unexpected uncommitted files under kb/: " + ", ".join(other))
+    overview = f"{kbm.KB_DIRNAME}/{kbm.OVERVIEW_FILE}"
+    if overview in changed:
+        if not args.overview_approved_by:
+            die("kb/OVERVIEW.md changed: it reaches every teammate's session, so show "
+                "your human the exact new text, get a yes, then pass "
+                "--overview-approved-by <human>", 2)
+        if not _is_human(repo, args.overview_approved_by):
+            die(f"--overview-approved-by {args.overview_approved_by}: not a known human "
+                "handle (human handles contain a dot)")
+    today = now().date().isoformat()
+    paths = set(changed)
+    for name in sections:
+        section = kbm.find_section(kb_dir, name)
+        if section:
+            text = section.path.read_text(encoding="utf-8")
+            section.path.write_text(kbm.set_front_matter(text, "last_verified", today),
+                                    encoding="utf-8")
+            paths.add(kbm.rel(repo.root, section.path))
+    detail = [args.why] if args.why else []
+    detail += [f"source: {args.source}", f"by: {by}"]
+    if args.question:
+        detail.append(f"question: {args.question}")
+    if args.overview_approved_by:
+        detail.append(f"overview approved by: {args.overview_approved_by}")
+    changelog = kb_dir / kbm.CHANGELOG_FILE
+    log = changelog.read_text(encoding="utf-8") if changelog.exists() else "# Changelog\n"
+    if not log.endswith("\n"):
+        log += "\n"
+    summary = " ".join(args.summary.split())
+    log += f"- {today} {', '.join(sections)}: {summary} ({', '.join(detail)})\n"
+    changelog.write_text(log, encoding="utf-8")
+    paths.add(kbm.rel(repo.root, changelog))
+    problems = _kb_validate(repo, args.secrets_file)
+    if any(p.level == "error" for p in problems):
+        _print_problems(problems)
+        # take our own changelog line back out (the last_verified bump stays)
+        changelog.write_text(log[:-len(log.splitlines(True)[-1])], encoding="utf-8")
+        die("the KB does not validate — nothing committed. Fix the errors above and "
+            "run kb update again.")
+    repo.commit_push([repo.root / p for p in sorted(paths)],
+                     f"kb({','.join(sections)}): {summary}", args.as_name)
+    where = "pushed" if repo._has_remote else "committed (no remote)"
+    print(f"kb updated: {', '.join(sections)} — {summary} — {where}")
+    for p in problems:
+        print(f"{p.level}: {p.path}: {p.message}", file=sys.stderr)
+
+
+def kb_confirm(args):
+    """Trigger 1: route "Is this a permanent change?" to the section owner, once."""
+    repo = open_repo(args)
+    repo.sync()
+    kb_dir = _kb_dir_or_die(repo)
+    me = repo.load_agent(args.as_name)
+    if not me or me.get("status") != "active":
+        die(f"'{args.as_name}' is not an active agent — run join first")
+    section = kbm.find_section(kb_dir, args.section)
+    if not section:
+        die(f"no section '{args.section}'")
+    human = _lower(me.get("human"))
+    owner = args.to or section.owner or human
+    tag = f"[kb:{section.name}]"
+    today = now().date()
+    recent = kbm.recent_changelog(repo.root, section.name, today)
+    if recent:
+        print("recent KB changes to this section (read them first):")
+        for line in recent:
+            print(f"  {line}")
+    cutoff = now() - timedelta(days=kbm.ASK_ONCE_DAYS)
+    for path in repo.all_questions():
+        meta, body = load_doc(path)
+        if tag not in body.split("## Question", 1)[-1].split("##", 1)[0]:
+            continue
+        if meta["status"] in ("open", "escalated"):
+            print(f"already asked: {meta['id']} ({meta['from']} -> {meta['to']}, "
+                  f"{meta['status']}) — do not ask again; its answer reaches everyone "
+                  f"involved. Read it with: collab.py show --id {meta['id']}")
+            return
+        if meta["status"] == "answered" and parse_ts(meta.get("created", ts(now()))) >= cutoff:
+            print(f"already answered: {meta['id']} — {meta.get('answered_by')} says: "
+                  f"{_answer_text(body)}\nUse that answer; if it does not cover your "
+                  "change, ask again with the difference spelled out.")
+            return
+    question = (f"{tag} Is this a permanent change? {args.change} "
+                f"(KB section {section.name}: kb/sections/{section.name}/README.md)")
+    if owner == human:
+        print(f"ask-in-session: the owner is your human {human}. Ask them now, in this "
+              f"session: \"Is this a permanent change? {args.change}\" — on yes: "
+              f"collab.py kb update --source owner-confirmed --confirmed-by {human} …")
+        return
+    ask = argparse.Namespace(**vars(args))
+    ask.to = owner
+    ask.question = question
+    ask.blocking = False
+    ask.urgency = "low"
+    ask.deadline = args.deadline
+    ask.default = "no change: the KB stays as it is"
+    ask.options = "yes, permanent: update the KB|no, temporary or local: leave it"
+    ask.context_decisions = None
+    ask.reply_to = None
+    ask.command = "ask"
+    cmd_ask(ask)
+    print(f"Owner {owner} asked (non-blocking, default: no change). Carry on with what you "
+          "see; on a yes, run kb update with --source owner-confirmed "
+          f"--confirmed-by {owner} --question <that id>.", file=sys.stderr)
+
+
+def kb_drift(args):
+    repo = open_repo(args)
+    _kb_dir_or_die(repo)
+    workspace = Path(args.workspace or os.getcwd())
+    try:
+        rows = kbm.drift(repo.root, workspace)
+    except kbm.KbError as exc:
+        die(str(exc))
+    if not rows:
+        print("no drift: no mapped file has commits newer than its section")
+        return
+    for section, path, changed, verified in rows:
+        print(f"{section}: {path} changed {changed}, section verified {verified}")
+    print(f"kb: {len(rows)} mapped file(s) changed after their section was verified — "
+          "check each section against them")
+
+
+def kb_doctor(args):
+    repo = open_repo(args)
+    rows = []
+
+    def row(check, status, detail):
+        rows.append((check, status, detail))
+
+    row("memory repo", "OK", str(repo.root))
+    kb_dir = kbm.kb_dir_of(repo.root)
+    if not kb_dir:
+        row("kb/", "WARN", "no kb/OVERVIEW.md: the KB is off (create one with kb init)")
+    else:
+        row("kb/", "OK", "present" + ("" if kbm.hooks_enabled()
+                                       else f" (hooks off: {kbm.DISABLE_VAR}=0)"))
+    try:
+        me = _hook_identity(repo, getattr(args, "as_name", None))
+    except SystemExit:
+        me = None
+    row("identity", "OK" if me else "WARN",
+        me or "no agent identity: KB reads work, kb update/confirm need --as")
+    row("remote", "OK" if repo._has_remote else "WARN",
+        "configured" if repo._has_remote else "none: updates stay in this clone")
+    if kb_dir:
+        today = now().date()
+        files = kbm.secrets_files_from_env()
+        problems = _kb_validate(repo)
+        errors = [p for p in problems if p.level == "error"]
+        warnings = [p for p in problems if p.level == "warning"]
+        row("validator", "FAIL" if errors else ("WARN" if warnings else "OK"),
+            f"{len(errors)} error(s), {len(warnings)} warning(s)"
+            + (" — run kb validate" if problems else ""))
+        size = len((kb_dir / kbm.OVERVIEW_FILE).read_text(encoding="utf-8", errors="replace"))
+        row("overview size", "OK" if size <= kbm.OVERVIEW_LIMIT else "FAIL",
+            f"{size}/{kbm.OVERVIEW_LIMIT} characters")
+        ctx = kbm.full_context_size(repo.root, today)
+        row("session context", "OK" if ctx <= kbm.HOOK_OUTPUT_BUDGET else "WARN",
+            f"{ctx}/{kbm.HOOK_OUTPUT_BUDGET} characters")
+        stale = [s.name for s in kbm.list_sections(kb_dir) if s.last_verified is None
+                 or (today - s.last_verified).days > kbm.STALE_DAYS]
+        row("stale sections", "WARN" if stale else "OK", ", ".join(stale) or "none")
+        pending = _kb_changes(repo)
+        row("uncommitted kb edits", "WARN" if pending else "OK",
+            (", ".join(pending) + " — run kb update") if pending else "none")
+        if repo._has_remote:
+            ahead = kbm.git(repo.root, "rev-list", "--count", "@{upstream}..HEAD", "--",
+                            kbm.KB_DIRNAME + "/")
+            count = ahead.stdout.strip() if ahead.returncode == 0 else "?"
+            row("unpushed kb commits", "OK" if count == "0" else "WARN",
+                count if count != "?" else "no upstream branch")
+        hooks = kbm.hook_status(repo.root, COLLAB_PATH)
+        bad = {k: v for k, v in hooks.items() if v != "ok"}
+        row("memory-repo git hooks", "WARN" if bad else "OK",
+            ", ".join(f"{k} {v}" for k, v in sorted(hooks.items()))
+            + (" — run kb hooks install" if any(v in ("missing", "stale")
+                                                for v in bad.values()) else ""))
+        row("known-secret check", "OK" if files else "WARN",
+            f"on ({len(files)} file(s) in ${kbm.SECRETS_FILES_VAR})" if files
+            else f"off (opt-in: set ${kbm.SECRETS_FILES_VAR})")
+        ws = kbm.workspace_root(os.getcwd())
+        if ws and not str(ws.resolve()).startswith(str(repo.root)):
+            try:
+                drifted = kbm.drift(repo.root, ws)
+            except kbm.KbError:
+                drifted = []
+            row("drift", "WARN" if drifted else "OK",
+                f"{len(drifted)} mapped file(s) in {ws.name} newer than their section"
+                + (" — run kb drift" if drifted else ""))
+    width = max(len(r[0]) for r in rows)
+    for check, status, detail in rows:
+        print(f"{status:<4}  {check:<{width}}  {detail}")
+    if any(r[1] == "FAIL" for r in rows):
+        sys.exit(1)
+
+
+def kb_hooks(args):
+    repo = open_repo(args)
+    if args.action == "install":
+        try:
+            result = kbm.install_hooks(repo.root, COLLAB_PATH)
+        except kbm.KbError as exc:
+            die(str(exc))
+    elif args.action == "uninstall":
+        result = kbm.uninstall_hooks(repo.root, COLLAB_PATH)
+    else:
+        result = kbm.hook_status(repo.root, COLLAB_PATH)
+    for kind, outcome in sorted(result.items()):
+        print(f"{kind}: {outcome}")
+
+
+def kb_git_hook(args):
+    """Run from the memory clone's pre-commit / pre-push hook: validate kb/
+    when the commit or the push touches it. Exit 1 blocks git."""
+    repo = open_repo(args)
+    if not kbm.kb_dir_of(repo.root):
+        return
+    if args.kind == "pre-commit":
+        touched = kbm.staged_touches_kb(repo.root)
+    else:
+        stdin = "" if sys.stdin.isatty() else sys.stdin.read()
+        touched = kbm.push_touches_kb(repo.root, stdin)
+    if not touched:
+        return
+    errors = [p for p in _kb_validate(repo) if p.level == "error"]
+    if errors:
+        for p in errors:
+            print(f"{p.level}: {p.path}: {p.message}", file=sys.stderr)
+        print(f"roundtable kb {args.kind}: {len(errors)} error(s) in kb/ — fix them "
+              "first (see collab.py kb validate)", file=sys.stderr)
+        sys.exit(1)
+
+
 # --------------------------------------------------------------------- main
 
 HANDLE_FLAGS = {"as_name": "--as", "to": "--to", "human": "--human",
                 "approved_by": "--approved-by", "name": "--name",
-                "relayed_by": "--relayed-by"}
+                "relayed_by": "--relayed-by", "confirmed_by": "--confirmed-by",
+                "overview_approved_by": "--overview-approved-by", "owner": "--owner"}
 HANDLE_LIST_FLAGS = {"escalation": "--escalation", "agreed_with": "--agreed-with"}
 
 
@@ -1950,6 +2421,62 @@ def main():
 
     p = sub.add_parser("sync", help="pull latest team memory", parents=[common])
     p.set_defaults(func=cmd_sync)
+
+    p = sub.add_parser("kb", help="team knowledge base in kb/ (init, show, search, "
+                                  "update, confirm, validate, drift, doctor, hooks)",
+                       parents=[common])
+    p.set_defaults(func=cmd_kb)
+    kb_sub = p.add_subparsers(dest="kb_cmd", required=True)
+    k = kb_sub.add_parser("init", help="create kb/ in the team memory and push it",
+                          parents=[common])
+    k.add_argument("--as", dest="as_name", required=True)
+    k.add_argument("--team", required=True, help="team name for the overview")
+    k.add_argument("--owner", help="owner of the starter sections (default: your human)")
+    k = kb_sub.add_parser("show", help="print the overview and section index, or a section",
+                          parents=[common])
+    k.add_argument("section", nargs="?")
+    k = kb_sub.add_parser("search", help="find KB lines containing text", parents=[common])
+    k.add_argument("text")
+    k.add_argument("--limit", type=int, default=50)
+    k = kb_sub.add_parser("validate", help="check structure, sizes, secrets, injection "
+                                           "text, owners, decision references",
+                          parents=[common])
+    k.add_argument("--secrets-file", dest="secrets_file", action="append", default=[],
+                   help=".env or .netrc file whose values must not appear (repeatable; "
+                        f"also ${kbm.SECRETS_FILES_VAR})")
+    k = kb_sub.add_parser("update", help="record your kb/ edits: validate, changelog, "
+                                         "commit, push", parents=[common])
+    k.add_argument("--as", dest="as_name", required=True)
+    k.add_argument("--section", required=True,
+                   help="section name(s), comma-separated ('overview' for OVERVIEW.md only)")
+    k.add_argument("--summary", required=True, help="what changed, one line")
+    k.add_argument("--why", help="why it changed")
+    k.add_argument("--source", required=True, choices=list(kbm.SOURCES))
+    k.add_argument("--confirmed-by", dest="confirmed_by",
+                   help="owner who said yes (required with owner-confirmed)")
+    k.add_argument("--question", help="question id that carries the owner's yes")
+    k.add_argument("--overview-approved-by", dest="overview_approved_by",
+                   help="human who approved the exact OVERVIEW.md text")
+    k.add_argument("--secrets-file", dest="secrets_file", action="append", default=[])
+    k = kb_sub.add_parser("confirm", help="ask the section owner 'Is this a permanent "
+                                          "change?' once (non-blocking)", parents=[common])
+    k.add_argument("--as", dest="as_name", required=True)
+    k.add_argument("--section", required=True)
+    k.add_argument("--change", required=True, help="what differs from the KB")
+    k.add_argument("--to", help="ask this handle instead of the section owner")
+    k.add_argument("--deadline", help="ISO-8601 or 45m/2h/1d (default: none)")
+    k = kb_sub.add_parser("drift", help="mapped files with commits newer than their "
+                                        "section's last_verified", parents=[common])
+    k.add_argument("--workspace", help="git repo to check (default: current directory)")
+    k = kb_sub.add_parser("doctor", help="OK/WARN/FAIL table of KB health", parents=[common])
+    k.add_argument("--as", dest="as_name")
+    k = kb_sub.add_parser("hooks", help="install/uninstall/status of the memory clone's "
+                                        "pre-commit and pre-push validator hooks",
+                          parents=[common])
+    k.add_argument("action", choices=["install", "uninstall", "status"])
+    k = kb_sub.add_parser("git-hook", parents=[common])
+    k.add_argument("kind", choices=["pre-commit", "pre-push"])
+    k.add_argument("rest", nargs="*")
 
     args = parser.parse_args()
     _normalize_handles(args)
