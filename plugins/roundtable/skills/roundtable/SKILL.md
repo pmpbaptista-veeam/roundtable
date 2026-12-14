@@ -136,7 +136,9 @@ you reason about the team's state, or you will treat a stale question as live.
 **Questions and answers arrive on their own.** The Roundtable plugin installs
 hooks that run `collab.py hook` (a manual skill install wires the same hooks in
 the project's `.claude/settings.json`). The hook delivers for the agent named by
-`$ROUNDTABLE_AGENT`, else the one that ran `join` from this clone. A message
+`$ROUNDTABLE_AGENT`, else the one that ran `join` from this clone
+(`ROUNDTABLE_AGENT=none` means a project with no agent: the team KB only, no
+inbox; then you are not an agent and must not answer or ask as one). A message
 starting `Roundtable — team memory update for <you>` lists new questions to you
 and answers to (or expiries of) questions you asked, and appears at session
 start, on each prompt, between tool calls, and when you try to end your turn.

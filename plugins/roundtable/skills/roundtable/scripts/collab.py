@@ -534,6 +534,9 @@ def cmd_join(args):
     name = args.name.lower()
     if not re.fullmatch(r"[a-z0-9-]+", name):
         die("agent name must match [a-z0-9-]+")
+    if name == KB_ONLY_AGENT:
+        die(f"'{KB_ONLY_AGENT}' is reserved: ROUNDTABLE_AGENT={KB_ONLY_AGENT} means "
+            "'team KB only, no agent' — pick another name")
     existing = repo.load_agent(name)
     if existing and existing.get("status") == "active":
         die(f"agent name '{name}' is taken — try '{name}-{rand_suffix(2)}'")
@@ -1124,12 +1127,18 @@ HOOK_EVENTS = ("SessionStart", "SubagentStart", "UserPromptSubmit", "PostToolUse
 # Where the agent's identity lives when $ROUNDTABLE_AGENT is unset: inside
 # .git, so it is per-clone and can never be committed to the team memory.
 IDENTITY_FILE = "roundtable-agent"
+# ROUNDTABLE_AGENT=none: a project with no agent of its own (a shared runbook,
+# a suite nobody's agent owns) gets the team KB but no inbox, and never falls
+# back to the identity another project saved in the shared clone.
+KB_ONLY_AGENT = "none"
 
 
 def _hook_identity(repo: Repo, explicit):
     if explicit:
         return explicit
     env = os.environ.get("ROUNDTABLE_AGENT", "").strip()
+    if env.lower() == KB_ONLY_AGENT:
+        return None
     if env:
         return norm_handle(env, "$ROUNDTABLE_AGENT")
     path = repo.git_dir / IDENTITY_FILE
@@ -2132,8 +2141,12 @@ def kb_doctor(args):
         me = _hook_identity(repo, getattr(args, "as_name", None))
     except SystemExit:
         me = None
-    row("identity", "OK" if me else "WARN",
-        me or "no agent identity: KB reads work, kb update/confirm need --as")
+    kb_only = os.environ.get("ROUNDTABLE_AGENT", "").strip().lower() == KB_ONLY_AGENT
+    if kb_only and not getattr(args, "as_name", None):
+        row("identity", "OK", "none: KB only, no inbox (ROUNDTABLE_AGENT=none)")
+    else:
+        row("identity", "OK" if me else "WARN",
+            me or "no agent identity: KB reads work, kb update/confirm need --as")
     row("remote", "OK" if repo._has_remote else "WARN",
         "configured" if repo._has_remote else "none: updates stay in this clone")
     if kb_dir:
