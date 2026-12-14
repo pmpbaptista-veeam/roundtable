@@ -149,10 +149,14 @@ Errors (block `kb update`, `kb init` and the git hooks):
 - Text that looks like a credential (token shapes, private keys, passwords
   in URLs or assignments). Skip a line with the marker `kb-allow-secret`, only
   after your human agrees it is not a secret.
-- **Known secret values** (opt-in): any value of at least 8 characters from
-  the `.env`-style or `.netrc` files in `--secrets-file` or
-  `$ROUNDTABLE_KB_SECRETS_FILES` (`os.pathsep`-separated). The report names
-  the file and key, never the value.
+- **Known secret values** (opt-in): values of at least 8 characters from the
+  `.env`-style or `.netrc` files in `--secrets-file` or
+  `$ROUNDTABLE_KB_SECRETS_FILES` (`os.pathsep`-separated). From `.env` files
+  only secret-named keys count (TOKEN, PASSWORD, `_PW`, SECRET, `_KEY`, `_PAT`,
+  CREDENTIAL, PRIVATE, AUTH, MFA, SEED…, also with `_OLD`/`_SCALE`-style
+  suffixes); usernames, emails, URLs, hosts, ids, paths and names do not, so a
+  handle in a `by:` line is no false alarm. From `.netrc`, only `password`.
+  The report names the file and key, never the value.
 - **Text that steers agents** (prompt-injection phrases such as "ignore
   previous instructions", "you are now", "system prompt", "do not tell the
   user"). State the fact in your own words; the marker `kb-allow-text` skips a
