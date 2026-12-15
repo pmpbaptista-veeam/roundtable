@@ -457,6 +457,377 @@ def section_unpushed(root: Path, section: str) -> bool:
     return done.returncode == 0 and bool(done.stdout.strip())
 
 
+# ------------------------------------------- shared clone: drafts, kb.json
+#
+# Several agents may draft KB changes in one clone at once, each leaving its
+# work uncommitted until its human agrees. `kb update --section X` commits
+# only X's work: kb.json is one shared file, so the commit carries HEAD's
+# kb.json plus the entries of the named sections (mapping_publish), and the
+# sync carries everyone's kb.json drafts over by entry, not by text
+# (carry_mapping), so two drafts never conflict in it.
+
+MAPPING_PATH = f"{KB_DIRNAME}/{MAPPING_FILE}"
+DRAFT_WARN_SECONDS = 24 * 3600
+
+
+def mapping_doc(text: Optional[str]) -> Optional[dict]:
+    """kb.json text as a dict with a "tracked" list, or None when it is not that."""
+    if text is None:
+        return None
+    try:
+        doc = json.loads(text)
+    except ValueError:
+        return None
+    if not isinstance(doc, dict) or not isinstance(doc.get("tracked"), list):
+        return None
+    return doc
+
+
+def dump_mapping(doc: dict) -> str:
+    """The format kb init writes."""
+    return json.dumps(doc, indent=2) + "\n"
+
+
+def _entry_key(entry) -> str:
+    return json.dumps(entry, sort_keys=True)
+
+
+def entry_section(entry) -> Optional[str]:
+    section = entry.get("section") if isinstance(entry, dict) else None
+    return section if isinstance(section, str) else None
+
+
+def mapping_delta(old: dict, new: dict) -> Tuple[list, list]:
+    """(added, removed) entries from `old` to `new`; a changed entry is a
+    removal plus an addition. Duplicates count as often as they occur."""
+    def counts(entries):
+        out: Dict[str, int] = {}
+        for e in entries:
+            out[_entry_key(e)] = out.get(_entry_key(e), 0) + 1
+        return out
+    before, after = counts(old["tracked"]), counts(new["tracked"])
+    added, removed = [], []
+    seen: Dict[str, int] = {}
+    for e in new["tracked"]:
+        k = _entry_key(e)
+        seen[k] = seen.get(k, 0) + 1
+        if seen[k] > before.get(k, 0):
+            added.append(e)
+    seen = {}
+    for e in old["tracked"]:
+        k = _entry_key(e)
+        seen[k] = seen.get(k, 0) + 1
+        if seen[k] > after.get(k, 0):
+            removed.append(e)
+    return added, removed
+
+
+def apply_mapping_delta(doc: dict, added: list, removed: list) -> dict:
+    """`doc` with `removed` taken out (once each) and `added` appended (unless
+    already there): replaying one kb.json draft onto another base."""
+    drop: Dict[str, int] = {}
+    for e in removed:
+        drop[_entry_key(e)] = drop.get(_entry_key(e), 0) + 1
+    kept = []
+    for e in doc["tracked"]:
+        k = _entry_key(e)
+        if drop.get(k):
+            drop[k] -= 1
+            continue
+        kept.append(e)
+    have = {_entry_key(e) for e in kept}
+    for e in added:
+        if _entry_key(e) not in have:
+            kept.append(e)
+            have.add(_entry_key(e))
+    out = dict(doc)
+    out["tracked"] = kept
+    return out
+
+
+def head_text(root: Path, rel_path: str, rev: str = "HEAD") -> Optional[str]:
+    done = git(root, "show", f"{rev}:{rel_path}")
+    return done.stdout if done.returncode == 0 else None
+
+
+def mapping_publish(head: Optional[str], work: Optional[str], sections) -> Tuple[Optional[str], List[str]]:
+    """What `kb update --section <sections>` commits as kb.json: HEAD's
+    entries plus the working tree's added, removed or changed entries whose
+    section is named. Returns (text to commit or None when kb.json is not
+    part of the commit, names of the drafts left out). A working-tree kb.json
+    that is not valid JSON is left out whole ("kb.json")."""
+    if work is None or work == head:
+        return None, []
+    head_doc, work_doc = mapping_doc(head), mapping_doc(work)
+    if work_doc is None or (head is not None and head_doc is None):
+        return None, [MAPPING_FILE]
+    if head_doc is None:  # kb.json is new in the working tree
+        head_doc = {"version": work_doc.get("version", MAPPING_VERSION), "tracked": []}
+    added, removed = mapping_delta(head_doc, work_doc)
+    named = set(sections)
+    ours_add = [e for e in added if entry_section(e) in named]
+    ours_rem = [e for e in removed if entry_section(e) in named]
+    others = sorted({entry_section(e) or MAPPING_FILE for e in added + removed
+                     if entry_section(e) not in named})
+    rest = {k: v for k, v in work_doc.items() if k != "tracked"}
+    if rest != {k: v for k, v in head_doc.items() if k != "tracked"}:
+        others = sorted(set(others) | {MAPPING_FILE})
+    if not ours_add and not ours_rem:
+        return None, others
+    result = apply_mapping_delta(head_doc, ours_add, ours_rem)
+    if result == work_doc:
+        return work, others        # everything in the draft is ours: keep its bytes
+    return dump_mapping(result), others
+
+
+MAPPING_BACKUP = "kb.json.draft"
+
+
+def mapping_backup_path(git_dir: Path) -> Path:
+    return Path(git_dir) / "roundtable-kb" / MAPPING_BACKUP
+
+
+def _merge_onto(target: dict, base: dict, *drafts: dict) -> dict:
+    """`target` plus each draft's entry delta against `base`."""
+    out = target
+    for draft in drafts:
+        added, removed = mapping_delta(base, draft)
+        out = apply_mapping_delta(out, added, removed)
+    return out
+
+
+def _write_merged(path: Path, merged: dict, exact: Dict[str, str]) -> None:
+    """Write `merged`, reusing the bytes of a known text that already says it."""
+    for text in exact.values():
+        if text is not None and mapping_doc(text) == merged:
+            path.write_text(text, encoding="utf-8")
+            return
+    path.write_text(dump_mapping(merged), encoding="utf-8")
+
+
+def recover_mapping(root: Path, git_dir: Path) -> str:
+    """Restore kb.json drafts that a sync killed inside carry_mapping's window
+    left in .git/roundtable-kb/kb.json.draft: the current kb.json (or HEAD's)
+    plus the backup's entry delta against the HEAD it was taken from. Call
+    only under the clone lock (a live sync owns a backup while it runs).
+    Returns "restored", "pending" (could not merge, backup kept) or ""."""
+    backup = mapping_backup_path(git_dir)
+    if not backup.is_file():
+        return ""
+    try:
+        record = json.loads(backup.read_text(encoding="utf-8"))
+        base_text, work_text = record["base"], record["work"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return "pending"
+    base, work = mapping_doc(base_text), mapping_doc(work_text)
+    path = Path(root) / MAPPING_PATH
+    current_text = read_text(path) if path.is_file() else None
+    current = mapping_doc(current_text)
+    if current is None:
+        current_text, current = head_text(root, MAPPING_PATH), None
+        current = mapping_doc(current_text)
+    if base is None or work is None or current is None:
+        return "pending"
+    try:
+        _write_merged(path, _merge_onto(current, base, work),
+                      {"work": work_text, "current": current_text})
+        backup.unlink()
+    except OSError:
+        return "pending"
+    return "restored"
+
+
+class carry_mapping:
+    """Around the rebase of a sync: carry the working tree's kb.json drafts
+    over by entry.
+
+    The working-tree kb.json is set to HEAD's before the rebase (so neither
+    the rebase nor its autostash sees a change there) and rebuilt after it:
+    the new HEAD's entries plus each draft's additions and removals. Two
+    agents' entries appended at the same place would otherwise conflict in
+    the autostash and leave conflict markers in a file every session reads.
+
+    The window is the rebase only (the caller fetches first and skips it when
+    nothing came in). The drafts and the HEAD they were taken from wait in
+    .git/roundtable-kb/kb.json.draft; a process killed in the window leaves
+    it, and recover_mapping restores it at the next sync, kb update or kb
+    doctor. If someone writes kb.json during the window (an editor does not
+    take the clone lock), their change is merged in, not overwritten."""
+
+    def __init__(self, root: Path, git_dir: Path):
+        self.root, self.git_dir = Path(root), Path(git_dir)
+        self.path = self.root / MAPPING_PATH
+        self.saved: Optional[str] = None
+
+    def __enter__(self):
+        try:
+            work = self.path.read_bytes().decode("utf-8")
+        except (OSError, UnicodeDecodeError):
+            return self
+        head = head_text(self.root, MAPPING_PATH)
+        if head is None or work == head:
+            return self
+        if mapping_doc(head) is None or mapping_doc(work) is None:
+            return self      # not mergeable by entry: the autostash does what it can
+        backup = mapping_backup_path(self.git_dir)
+        try:
+            backup.parent.mkdir(parents=True, exist_ok=True)
+            temp = backup.with_suffix(".tmp")
+            temp.write_text(json.dumps({"base": head, "work": work}), encoding="utf-8")
+            os.replace(str(temp), str(backup))
+            self.path.write_text(head, encoding="utf-8")
+        except OSError:
+            return self
+        self.saved, self.head, self.backup = work, head, backup
+        self.stash = self._stash_ref()
+        return self
+
+    def _stash_ref(self) -> str:
+        done = git(self.root, "rev-parse", "-q", "--verify", "refs/stash")
+        return done.stdout.strip() if done.returncode == 0 else ""
+
+    def _from_autostash(self) -> Optional[dict]:
+        """A write that landed just before the rebase went into its autostash,
+        whose pop then conflicted with the new HEAD in kb.json: that write, as
+        the autostash (still in the stash list) holds it."""
+        if self._stash_ref() in ("", self.stash):
+            return None
+        return mapping_doc(head_text(self.root, MAPPING_PATH, rev="stash@{0}"))
+
+    def _settle_autostash(self) -> None:
+        """kb.json is merged by entry now: clear its conflict, and drop the
+        kept autostash when kb.json was its only conflict."""
+        git(self.root, "reset", "-q", "--", MAPPING_PATH)
+        left = git(self.root, "diff", "--name-only", "--diff-filter=U")
+        if left.returncode == 0 and not left.stdout.strip():
+            git(self.root, "stash", "drop", "-q")
+
+    def __exit__(self, *exc):
+        if self.saved is None:
+            return False
+        base, work = mapping_doc(self.head), mapping_doc(self.saved)
+        new_head = head_text(self.root, MAPPING_PATH)
+        new_doc = mapping_doc(new_head)
+        now = read_text(self.path) if self.path.is_file() else None
+        theirs, settle = None, False
+        if now not in (self.head, new_head):   # someone wrote kb.json in the window
+            theirs = mapping_doc(now)
+            if theirs is None:
+                theirs = self._from_autostash()
+                settle = theirs is not None
+            if theirs is None:
+                return False          # keep their file; the backup waits for recovery
+        target = new_doc if new_doc is not None else base
+        drafts = [d for d in (theirs, work) if d is not None]
+        try:
+            _write_merged(self.path, _merge_onto(target, base, *drafts),
+                          {"work": self.saved, "new_head": new_head, "now": now})
+            self.backup.unlink()
+        except OSError:
+            return False
+        if settle:
+            self._settle_autostash()
+        return False
+
+
+def export_kb(root: Path, dest: Path, tree: Optional[str] = None,
+              env: Optional[dict] = None) -> bool:
+    """Write the kb/ files of `tree` (a commit or tree), or of the index that
+    `env` points at (GIT_INDEX_FILE), under dest/kb: what a commit or a push
+    holds, to validate it apart from other agents' uncommitted drafts."""
+    env = dict(env if env is not None else os.environ, GIT_TERMINAL_PROMPT="0")
+    if tree:
+        listing = run(["git", "-C", str(root), "ls-tree", "-r", "-z", tree, "--",
+                       f"{KB_DIRNAME}/"], timeout=call_timeout(GIT_TIMEOUT), env=env)
+    else:
+        listing = run(["git", "-C", str(root), "ls-files", "-s", "-z", "--",
+                       f"{KB_DIRNAME}/"], timeout=call_timeout(GIT_TIMEOUT), env=env)
+    if listing.returncode != 0:
+        return False
+    entries = []
+    for field in listing.stdout.split("\0"):
+        if "\t" not in field:
+            continue
+        meta, path = field.split("\t", 1)
+        parts = meta.split()
+        mode = parts[0]
+        sha = parts[2] if tree else parts[1]
+        if mode in ("100644", "100755"):
+            entries.append((sha, path))
+    if not entries:
+        return True
+    try:
+        done = subprocess.run(["git", "-C", str(root), "cat-file", "--batch"],
+                              input="".join(f"{sha}\n" for sha, _ in entries).encode(),
+                              capture_output=True, env=env,
+                              timeout=call_timeout(GIT_TIMEOUT))
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    if done.returncode != 0:
+        return False
+    data, pos = done.stdout, 0
+    for _, path in entries:
+        end = data.index(b"\n", pos)
+        size = int(data[pos:end].split()[2])
+        body = data[end + 1:end + 1 + size]
+        pos = end + 1 + size + 1
+        target = Path(dest) / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(body)
+    return True
+
+
+class Draft(NamedTuple):
+    name: str           # a section, "overview", or a kb/ file nobody's section owns
+    age: float          # seconds since the newest file of the draft changed
+    files: List[str]
+
+
+def drafts(root: Path, now_ts: Optional[float] = None) -> List[Draft]:
+    """Uncommitted KB work in the clone, one entry per section: its files,
+    kb.json when entries name it, and its age (newest mtime of its own files;
+    kb.json's only for a draft that is just kb.json entries)."""
+    root = Path(root)
+    now_ts = time.time() if now_ts is None else now_ts
+    groups: Dict[str, List[str]] = {}
+    prefix = f"{KB_DIRNAME}/{SECTIONS_DIR}/"
+    for _, path in status_entries(root, f"{KB_DIRNAME}/"):
+        if path.startswith(prefix) and "/" in path[len(prefix):]:
+            name = path[len(prefix):].split("/", 1)[0]
+        elif path == f"{KB_DIRNAME}/{OVERVIEW_FILE}":
+            name = "overview"
+        elif path == MAPPING_PATH:
+            work = read_text(root / MAPPING_PATH)
+            _, names = mapping_publish(head_text(root, MAPPING_PATH), work, ())
+            for name in names or [MAPPING_FILE]:
+                groups.setdefault(name, []).append(path)
+            continue
+        else:
+            name = path[len(KB_DIRNAME) + 1:]
+        groups.setdefault(name, []).append(path)
+    out = []
+    for name, files in sorted(groups.items()):
+        times = []
+        # kb.json is shared: it dates a draft only when the draft has nothing else
+        own = [f for f in files if f != MAPPING_PATH] or files
+        for f in own:
+            try:
+                times.append((root / f).stat().st_mtime)
+            except OSError:
+                continue
+        age = max(0.0, now_ts - max(times)) if times else 0.0
+        out.append(Draft(name, age, sorted(files)))
+    return out
+
+
+def format_age(seconds: float) -> str:
+    if seconds < 3600:
+        return f"{int(seconds // 60)}m"
+    if seconds < 48 * 3600:
+        return f"{int(seconds // 3600)}h"
+    return f"{int(seconds // 86400)}d"
+
+
 # ---------------------------------------------------------- context text
 
 HEADER = "# Team knowledge base (Roundtable kb/)"
@@ -1279,49 +1650,91 @@ def _failed_update_path(git_dir: Path) -> Path:
     return Path(git_dir) / "roundtable-kb" / FAILED_UPDATE_FILE
 
 
-def record_failed_update(git_dir: Path, sections: List[str], summary: str) -> None:
-    """A kb update whose commit was undone (a lost push race, a rebase that
-    brought in an invalid KB): the next Stop of each session reminds once,
-    even if the tracked-file change was already settled."""
-    path = _failed_update_path(git_dir)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    record = {"id": hashlib.sha1(f"{time.time()} {os.getpid()} {summary}".encode())
-              .hexdigest()[:12], "sections": list(sections), "summary": summary,
-              "reminded": []}
-    path.write_text(json.dumps(record), encoding="utf-8")
-
-
-def clear_failed_update(git_dir: Path) -> None:
+def _failed_records(git_dir: Path) -> List[dict]:
     try:
-        _failed_update_path(git_dir).unlink()
-    except OSError:
-        pass
-
-
-def _failed_update_note(root: Path, git_dir: Path, session_id, status_now: str) -> str:
-    path = _failed_update_path(git_dir)
-    try:
-        record = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(_failed_update_path(git_dir).read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return ""
-    if not isinstance(record, dict) or not isinstance(record.get("sections"), list):
-        return ""
-    sections = [str(n) for n in record["sections"]]
-    still = any(_section_lines(status_now, n) for n in sections if n != "overview") or (
-        "overview" in sections and any(l[3:] == f"{KB_DIRNAME}/{OVERVIEW_FILE}"
-                                       for l in status_now.splitlines()))
-    if not still:
-        clear_failed_update(git_dir)  # the edits were committed some other way, or dropped
+        return []
+    if isinstance(data, dict) and isinstance(data.get("sections"), list):
+        data = {"records": [data]}       # v1.5.2-1.5.3: one record, no agent
+    records = data.get("records") if isinstance(data, dict) else None
+    return [r for r in records or [] if isinstance(r, dict)
+            and isinstance(r.get("sections"), list)]
+
+
+def _save_failed_records(git_dir: Path, records: List[dict]) -> None:
+    path = _failed_update_path(git_dir)
+    if not records:
+        try:
+            path.unlink()
+        except OSError:
+            pass
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"records": records}), encoding="utf-8")
+
+
+def record_failed_update(git_dir: Path, sections: List[str], summary: str,
+                         agent: Optional[str] = None) -> None:
+    """A kb update whose commit was undone (a lost push race, a rebase that
+    brought in an invalid KB): the next Stop of each of `agent`'s sessions
+    reminds once, even if the tracked-file change was already settled. One
+    record per agent and sections: agents sharing a clone keep their own."""
+    records = [r for r in _failed_records(git_dir)
+               if not (r.get("agent") == agent and set(r["sections"]) == set(sections))]
+    records.append({"id": hashlib.sha1(f"{time.time()} {os.getpid()} {summary}".encode())
+                    .hexdigest()[:12], "sections": list(sections), "summary": summary,
+                    "agent": agent, "reminded": []})
+    _save_failed_records(git_dir, records)
+
+
+def clear_failed_update(git_dir: Path, agent: Optional[str] = None,
+                        sections: Optional[List[str]] = None) -> None:
+    """After `agent` published `sections`: drop its records those sections
+    cover (or every record, when neither is given). Another agent's record
+    stays: its draft is still unpublished."""
+    if agent is None and sections is None:
+        _save_failed_records(git_dir, [])
+        return
+    done = set(sections or [])
+    _save_failed_records(git_dir, [
+        r for r in _failed_records(git_dir)
+        if not (r.get("agent") in (agent, None) and set(map(str, r["sections"])) <= done)])
+
+
+def _failed_update_note(root: Path, git_dir: Path, session_id, status_now: str,
+                        agent: Optional[str] = None) -> str:
+    records = _failed_records(git_dir)
+    if not records:
         return ""
     sid = str(session_id or "")
-    reminded = record.get("reminded") if isinstance(record.get("reminded"), list) else []
-    if sid in reminded:
+    keep, notes, changed = [], [], False
+    for record in records:
+        sections = [str(n) for n in record["sections"]]
+        still = any(_section_lines(status_now, n) for n in sections if n != "overview") or (
+            "overview" in sections and any(l[3:] == f"{KB_DIRNAME}/{OVERVIEW_FILE}"
+                                           for l in status_now.splitlines()))
+        if not still:   # the edits were committed some other way, or dropped
+            changed = True
+            continue
+        keep.append(record)
+        owner = record.get("agent")
+        if owner is not None and owner != agent:
+            continue    # another agent's draft in a shared clone: not this session's
+        reminded = record.get("reminded") if isinstance(record.get("reminded"), list) else []
+        if sid in reminded:
+            continue
+        record["reminded"] = reminded + [sid]
+        changed = True
+        notes.append(sections)
+    if changed:
+        try:
+            _save_failed_records(git_dir, keep)
+        except OSError:
+            pass
+    if not notes:
         return ""
-    record["reminded"] = reminded + [sid]
-    try:
-        path.write_text(json.dumps(record), encoding="utf-8")
-    except OSError:
-        pass
+    sections = list(dict.fromkeys(n for s in notes for n in s))
     return (f"The last `collab.py kb update` of section(s) {_short_list(sections)} did not "
             "reach the team (its commit was undone); the edits are still uncommitted in "
             "kb/. Run the kb update again now and check that it says \"pushed\".")
@@ -1348,7 +1761,7 @@ def _short_list(items: List[str], limit: int = 10) -> str:
     return f"{text}, and {rest} more" if rest > 0 else text
 
 
-def stop_reason(root: Path, git_dir: Path, payload: dict) -> str:
+def stop_reason(root: Path, git_dir: Path, payload: dict, agent: Optional[str] = None) -> str:
     """Stop: the reminder text, or "" to let the stop pass.
 
     Each change the stop sees is settled before it returns, so one change
@@ -1378,7 +1791,7 @@ def stop_reason(root: Path, git_dir: Path, payload: dict) -> str:
     pending = {f: s for f, s in changed.items()
                if settled.get(f) != prints[f] and (f in logged or start.get(f) != prints[f])}
     status_now = kb_status(root)
-    failed = _failed_update_note(root, git_dir, payload.get("session_id"), status_now)
+    failed = _failed_update_note(root, git_dir, payload.get("session_id"), status_now, agent)
     if not pending:
         return f"Roundtable KB: {failed}" if failed else ""
     names = {n for s in pending.values() for n in s}

@@ -28,9 +28,11 @@ team-memory/
 git provides identity (commit author), audit (history), synchronization
 (push/pull), and durability. `collab.py sync` pulls on demand; every other
 command pulls before acting anyway. Every mutating command syncs first
-(`git pull --rebase --autostash`, so an uncommitted edit in the clone, such as
-a KB section an agent is still writing, no longer stops the pull), then
-commits and pushes with bounded retry on rejection.
+(`git fetch`, then `git rebase --autostash` onto the upstream branch, so an
+uncommitted edit in the clone, such as a KB section an agent is still
+writing, does not stop the sync; not `git pull`, which reads `FETCH_HEAD`
+that a concurrent fetch in another process can rewrite), then commits and
+pushes with bounded retry on rejection.
 If the repo has no remote, push is skipped (local/demo mode).
 
 ## File format
@@ -301,8 +303,11 @@ answered question or declared out of band, by the same rules as a decision's
 `approved_by_human`); the memory clone's `commit-msg` hook refuses one without
 it. `kb/CHANGELOG.md` merges with `merge=union` (`kb/.gitattributes`), so
 concurrent appends from two agents both survive a rebase. `kb update` syncs
-before it writes, re-validates after a rebase, and keeps the agent's edits in
-the working tree when a push fails for good. Hooks validate the overview and
+before it writes, commits only the named sections (other agents' drafts in
+the same clone stay uncommitted; `kb.json` gets only the named sections'
+entries), validates the commit's tree, rebuilds and re-validates it after a
+rejected push, and keeps the agent's edits in the working tree when a push
+fails for good. Hooks validate the overview and
 sections again when they inject them and leave out any that fail. A KB
 question to a section owner is an ordinary non-blocking question whose text
 starts with `[kb:<section>]`.
@@ -324,8 +329,8 @@ starts with `[kb:<section>]`.
 - Every recipient has their own inbox directory and every question/decision is
   its own file, so concurrent agents rarely touch the same file.
 - The only shared write per file is answering; first-write-wins is enforced by
-  the status check after a fresh `pull --rebase`.
-- Push rejection → `pull --rebase` → retry, three attempts, then the command
+  the status check after a fresh sync.
+- Push rejection → sync (fetch + rebase) → retry, three attempts, then the command
   fails loudly (the agent should report it to its human, not retry forever).
 - Every command commits only the files it wrote (`git commit -- <paths>`).
   Other staged, modified or untracked files in the clone stay out of its

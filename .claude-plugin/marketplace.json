@@ -11,7 +11,7 @@
       "name": "roundtable",
       "source": "./plugins/roundtable",
       "description": "Team coordination for AI agents: named agents, human-in-the-loop escalation, a shared decision log and a team knowledge base in a plain git repo.",
-      "version": "1.5.3"
+      "version": "1.5.4"
     }
   ]
 }
