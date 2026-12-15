@@ -157,6 +157,17 @@ class SessionHooks(KbCase):
         self.assertIn("## Sections", text)
         self.assertIn("collab.py kb update", text)
 
+    def test_index_names_the_sections_folder_once(self):
+        self.init_kb()
+        text = self.context(self.hook(self.b, "SessionStart", "grace"))
+        where = str((self.b / "kb" / "sections").resolve())
+        self.assertEqual(text.count(where), 1)
+        self.assertIn(f"Each section is {where}/<name>/README.md.", text)
+        index = text.split("## Sections", 1)[1].split("## KB rules", 1)[0]
+        bullets = [l for l in index.splitlines() if l.startswith("- ")]
+        self.assertTrue(bullets)
+        self.assertFalse([l for l in bullets if " -> " in l or "README.md" in l])
+
     def test_session_start_works_without_identity(self):
         self.init_kb()
         self.ok(self.b, "sync")      # without an identity the hook pulls only a known KB

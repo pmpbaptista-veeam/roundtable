@@ -832,6 +832,8 @@ def format_age(seconds: float) -> str:
 
 HEADER = "# Team knowledge base (Roundtable kb/)"
 SECTIONS_HEADING = "## Sections (open one only when the task needs it)"
+# one line under the heading instead of a full path on every index line
+SECTIONS_WHERE = "Each section is {where}/<name>/README.md."
 RULES_HEADING = "## KB rules"
 
 
@@ -856,7 +858,7 @@ def _short(summary: str) -> str:
 
 def index_line(section: Section, today: date) -> str:
     owner = f" [owner: {section.owner}]" if section.owner else ""
-    line = f"- {section.name}: {_short(section.summary)}{owner} -> {section.path.resolve()}"
+    line = f"- {section.name}: {_short(section.summary)}{owner}"
     if section.last_verified is None:
         return line + " (not verified, check before you rely on it)"
     if (today - section.last_verified).days > STALE_DAYS:
@@ -865,10 +867,17 @@ def index_line(section: Section, today: date) -> str:
     return line
 
 
-def _render(notes, overview, index, rules) -> str:
+def sections_where(root: Path) -> str:
+    return str((Path(root) / KB_DIRNAME / SECTIONS_DIR).resolve())
+
+
+def _render(notes, overview, index, rules, where: str = "") -> str:
     lines = [HEADER, *(f"kb: {n}" for n in notes), "", overview, ""]
     if index:
-        lines += [SECTIONS_HEADING, *index, ""]
+        lines += [SECTIONS_HEADING]
+        if where:
+            lines.append(SECTIONS_WHERE.format(where=where))
+        lines += [*index, ""]
     lines += [RULES_HEADING, *(f"- {r}" for r in rules)]
     return "\n".join(lines)
 
@@ -902,7 +911,7 @@ def _parts(root: Path, today: date, checked: bool = False, subagent: bool = Fals
 
 def full_context_size(root: Path, today: date) -> int:
     overview, index, rules, _ = _parts(root, today)
-    return len(_render([], overview, index, rules))
+    return len(_render([], overview, index, rules, sections_where(root)))
 
 
 def build_context(root: Path, today: date, budget: int = HOOK_OUTPUT_BUDGET,
@@ -917,11 +926,12 @@ def build_context(root: Path, today: date, budget: int = HOOK_OUTPUT_BUDGET,
         notes.append(f"left out, the validator found secrets or steering text in "
                      f"{', '.join(left_out)}: tell your human and run `collab.py kb validate`")
     kept = len(index)
-    text = _render(notes, overview, index, rules)
+    where = sections_where(root)
+    text = _render(notes, overview, index, rules, where)
     while len(text) > budget and kept > 0:
         kept -= 1
         text = _render(notes + [f"index cut: {len(index) - kept} sections not listed, "
-                                "run `collab.py kb show`"], overview, index[:kept], rules)
+                                "run `collab.py kb show`"], overview, index[:kept], rules, where)
     if len(text) <= budget:
         return text
     notes.append("OVERVIEW.md cut to fit the session budget; read kb/OVERVIEW.md in full")
