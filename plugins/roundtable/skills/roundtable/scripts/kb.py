@@ -580,59 +580,153 @@ def mapping_publish(head: Optional[str], work: Optional[str], sections) -> Tuple
     return dump_mapping(result), others
 
 
+MAPPING_BACKUP = "kb.json.draft"
+
+
+def mapping_backup_path(git_dir: Path) -> Path:
+    return Path(git_dir) / "roundtable-kb" / MAPPING_BACKUP
+
+
+def _merge_onto(target: dict, base: dict, *drafts: dict) -> dict:
+    """`target` plus each draft's entry delta against `base`."""
+    out = target
+    for draft in drafts:
+        added, removed = mapping_delta(base, draft)
+        out = apply_mapping_delta(out, added, removed)
+    return out
+
+
+def _write_merged(path: Path, merged: dict, exact: Dict[str, str]) -> None:
+    """Write `merged`, reusing the bytes of a known text that already says it."""
+    for text in exact.values():
+        if text is not None and mapping_doc(text) == merged:
+            path.write_text(text, encoding="utf-8")
+            return
+    path.write_text(dump_mapping(merged), encoding="utf-8")
+
+
+def recover_mapping(root: Path, git_dir: Path) -> str:
+    """Restore kb.json drafts that a sync killed inside carry_mapping's window
+    left in .git/roundtable-kb/kb.json.draft: the current kb.json (or HEAD's)
+    plus the backup's entry delta against the HEAD it was taken from. Call
+    only under the clone lock (a live sync owns a backup while it runs).
+    Returns "restored", "pending" (could not merge, backup kept) or ""."""
+    backup = mapping_backup_path(git_dir)
+    if not backup.is_file():
+        return ""
+    try:
+        record = json.loads(backup.read_text(encoding="utf-8"))
+        base_text, work_text = record["base"], record["work"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return "pending"
+    base, work = mapping_doc(base_text), mapping_doc(work_text)
+    path = Path(root) / MAPPING_PATH
+    current_text = read_text(path) if path.is_file() else None
+    current = mapping_doc(current_text)
+    if current is None:
+        current_text, current = head_text(root, MAPPING_PATH), None
+        current = mapping_doc(current_text)
+    if base is None or work is None or current is None:
+        return "pending"
+    try:
+        _write_merged(path, _merge_onto(current, base, work),
+                      {"work": work_text, "current": current_text})
+        backup.unlink()
+    except OSError:
+        return "pending"
+    return "restored"
+
+
 class carry_mapping:
-    """Around a sync: carry the working tree's kb.json drafts over by entry.
+    """Around the rebase of a sync: carry the working tree's kb.json drafts
+    over by entry.
 
     The working-tree kb.json is set to HEAD's before the rebase (so neither
     the rebase nor its autostash sees a change there) and rebuilt after it:
     the new HEAD's entries plus each draft's additions and removals. Two
     agents' entries appended at the same place would otherwise conflict in
     the autostash and leave conflict markers in a file every session reads.
-    A copy waits in .git/roundtable-kb/ until the file is back."""
+
+    The window is the rebase only (the caller fetches first and skips it when
+    nothing came in). The drafts and the HEAD they were taken from wait in
+    .git/roundtable-kb/kb.json.draft; a process killed in the window leaves
+    it, and recover_mapping restores it at the next sync, kb update or kb
+    doctor. If someone writes kb.json during the window (an editor does not
+    take the clone lock), their change is merged in, not overwritten."""
 
     def __init__(self, root: Path, git_dir: Path):
         self.root, self.git_dir = Path(root), Path(git_dir)
         self.path = self.root / MAPPING_PATH
-        self.saved: Optional[bytes] = None
+        self.saved: Optional[str] = None
 
     def __enter__(self):
         try:
-            work = self.path.read_bytes()
-        except OSError:
+            work = self.path.read_bytes().decode("utf-8")
+        except (OSError, UnicodeDecodeError):
             return self
         head = head_text(self.root, MAPPING_PATH)
-        if head is None or work == head.encode("utf-8"):
+        if head is None or work == head:
             return self
-        if mapping_doc(head) is None or mapping_doc(work.decode("utf-8", "replace")) is None:
+        if mapping_doc(head) is None or mapping_doc(work) is None:
             return self      # not mergeable by entry: the autostash does what it can
-        backup = self.git_dir / "roundtable-kb" / "kb.json.draft"
+        backup = mapping_backup_path(self.git_dir)
         try:
             backup.parent.mkdir(parents=True, exist_ok=True)
-            backup.write_bytes(work)
+            temp = backup.with_suffix(".tmp")
+            temp.write_text(json.dumps({"base": head, "work": work}), encoding="utf-8")
+            os.replace(str(temp), str(backup))
             self.path.write_text(head, encoding="utf-8")
         except OSError:
             return self
         self.saved, self.head, self.backup = work, head, backup
+        self.stash = self._stash_ref()
         return self
+
+    def _stash_ref(self) -> str:
+        done = git(self.root, "rev-parse", "-q", "--verify", "refs/stash")
+        return done.stdout.strip() if done.returncode == 0 else ""
+
+    def _from_autostash(self) -> Optional[dict]:
+        """A write that landed just before the rebase went into its autostash,
+        whose pop then conflicted with the new HEAD in kb.json: that write, as
+        the autostash (still in the stash list) holds it."""
+        if self._stash_ref() in ("", self.stash):
+            return None
+        return mapping_doc(head_text(self.root, MAPPING_PATH, rev="stash@{0}"))
+
+    def _settle_autostash(self) -> None:
+        """kb.json is merged by entry now: clear its conflict, and drop the
+        kept autostash when kb.json was its only conflict."""
+        git(self.root, "reset", "-q", "--", MAPPING_PATH)
+        left = git(self.root, "diff", "--name-only", "--diff-filter=U")
+        if left.returncode == 0 and not left.stdout.strip():
+            git(self.root, "stash", "drop", "-q")
 
     def __exit__(self, *exc):
         if self.saved is None:
             return False
+        base, work = mapping_doc(self.head), mapping_doc(self.saved)
         new_head = head_text(self.root, MAPPING_PATH)
-        out = self.saved
-        if new_head is not None and new_head != self.head:
-            base, work = mapping_doc(self.head), mapping_doc(self.saved.decode("utf-8", "replace"))
-            new_doc = mapping_doc(new_head)
-            if new_doc is not None:
-                added, removed = mapping_delta(base, work)
-                merged = apply_mapping_delta(new_doc, added, removed)
-                out = (new_head if merged == new_doc
-                       else dump_mapping(merged)).encode("utf-8")
+        new_doc = mapping_doc(new_head)
+        now = read_text(self.path) if self.path.is_file() else None
+        theirs, settle = None, False
+        if now not in (self.head, new_head):   # someone wrote kb.json in the window
+            theirs = mapping_doc(now)
+            if theirs is None:
+                theirs = self._from_autostash()
+                settle = theirs is not None
+            if theirs is None:
+                return False          # keep their file; the backup waits for recovery
+        target = new_doc if new_doc is not None else base
+        drafts = [d for d in (theirs, work) if d is not None]
         try:
-            self.path.write_bytes(out)
+            _write_merged(self.path, _merge_onto(target, base, *drafts),
+                          {"work": self.saved, "new_head": new_head, "now": now})
             self.backup.unlink()
         except OSError:
-            pass
+            return False
+        if settle:
+            self._settle_autostash()
         return False
 
 

@@ -1197,7 +1197,7 @@ class SharedCloneDrafts(KbCase):
         for entry in (other, self.A_ENTRY, self.C_ENTRY):
             self.assertIn(entry, entries)
         self.assertEqual(self.git(self.a, "rev-parse", "HEAD").strip(), self.remote_head())
-        self.assertFalse((self.a / ".git/roundtable-kb/kb.json.draft").exists())
+        self.assertFalse(self.backup().exists())
 
     def test_failed_push_and_undo_keep_everything(self):
         self.drafts_of_a_and_c()
@@ -1309,6 +1309,128 @@ class SharedCloneDrafts(KbCase):
         self.assertIn("conventions", out["reason"])
         self.assertIsNone(self.hook(self.a, "Stop", "grace", session_id="sb",
                                     cwd=str(self.tmp)))
+
+    # -- carry_mapping's window (v1.5.4 review)
+    def backup(self):
+        return self.a / ".git" / "roundtable-kb" / kbm.MAPPING_BACKUP
+
+    def die_in_window(self):
+        """A sync killed between carry_mapping's enter and exit: kb.json is
+        HEAD's, the drafts are only in the backup."""
+        self.drafts_of_a_and_c()
+        saved = (self.a / "kb/kb.json").read_bytes()
+        kbm.carry_mapping(self.a, self.a / ".git").__enter__()   # and never exits
+        self.assertNotEqual((self.a / "kb/kb.json").read_bytes(), saved)
+        self.assertTrue(self.backup().is_file())
+        return saved
+
+    def upstream_entry(self):
+        other = {"pattern": "ts/*.md", "section": "troubleshooting"}
+        self.ok(self.b, "sync")
+        self.add_fact(self.b, "troubleshooting", "- fact from clone b")
+        self.add_entries(self.b, other)
+        self.ok(self.b, "kb", "update", "--as", "ada", "--section", "troubleshooting",
+                "--source", "observed", "--summary", "clone b")
+        return other
+
+    def test_killed_sync_backup_is_restored_by_the_next_sync(self):
+        saved = self.die_in_window()
+        result = self.run_cli(self.a, "sync")
+        self.assertEqual(result.code, 0, result.err)
+        self.assertIn("restored the kb.json drafts", result.err)
+        self.assertEqual((self.a / "kb/kb.json").read_bytes(), saved)   # byte for byte
+        self.assertFalse(self.backup().exists())
+
+    def test_killed_sync_backup_is_merged_onto_a_newer_head(self):
+        other = self.upstream_entry()
+        self.die_in_window()
+        self.ok(self.a, "sync")
+        entries = self.wt_entries()
+        for entry in (other, self.A_ENTRY, self.C_ENTRY):
+            self.assertIn(entry, entries)
+        self.assertFalse(self.backup().exists())
+
+    def test_killed_sync_backup_is_restored_by_doctor(self):
+        saved = self.die_in_window()
+        out = self.ok(self.a, "kb", "doctor", "--as", "grace")
+        line = next(l for l in out.splitlines() if "kb.json draft backup" in l)
+        self.assertTrue(line.startswith("WARN"), line)
+        self.assertIn("restored", line)
+        self.assertEqual((self.a / "kb/kb.json").read_bytes(), saved)
+        self.assertNotIn("kb.json draft backup", self.ok(self.a, "kb", "doctor"))
+
+    def test_doctor_warns_while_a_backup_cannot_be_merged(self):
+        self.die_in_window()
+        (self.a / "kb/kb.json").write_text("{oops", encoding="utf-8")
+        self.backup().write_text("not json", encoding="utf-8")
+        out = self.run_cli(self.a, "kb", "doctor").out
+        line = next(l for l in out.splitlines() if "kb.json draft backup" in l)
+        self.assertTrue(line.startswith("WARN") and "pending" in line, line)
+        self.assertTrue(self.backup().is_file())
+
+    def test_killed_sync_backup_is_restored_by_kb_update(self):
+        saved_snap = None
+        self.die_in_window()
+        saved_snap = self.snapshot()
+        self.add_fact(self.a, "ado-suite", "- b's fact")
+        self.add_entries(self.a, self.B_ENTRY)
+        with self.stale():                        # no sync: kb update recovers by itself
+            self.b_update()
+        self.assert_only_b_published()
+        self.assert_drafts_kept(saved_snap)
+        self.assertFalse(self.backup().exists())
+
+    def test_sync_with_nothing_new_leaves_kb_json_untouched(self):
+        self.drafts_of_a_and_c()
+        path = self.a / "kb/kb.json"
+        old = time.time() - 3600
+        os.utime(path, (old, old))
+        before = (path.read_bytes(), path.stat().st_mtime_ns)
+        self.ok(self.a, "sync")
+        self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), before)
+        self.assertFalse(self.backup().exists())
+
+    def test_concurrent_write_during_the_window_is_kept(self):
+        self.concurrent_write(before_rebase=True)    # lands in the autostash
+
+    def test_concurrent_write_after_the_rebase_is_kept(self):
+        self.concurrent_write(before_rebase=False)   # lands before carry_mapping exits
+
+    def concurrent_write(self, before_rebase):
+        other = self.upstream_entry()
+        self.drafts_of_a_and_c()
+        theirs = {"pattern": "edit/*.py", "section": "conventions"}
+        real = collab.Repo._run
+
+        def editor_writes(repo, *args, **kwargs):
+            if args[:2] == ("rebase", "--autostash") and not before_rebase:
+                result = real(repo, *args, **kwargs)
+                path = repo.root / "kb/kb.json"
+                doc = json.loads(path.read_text(encoding="utf-8"))
+                doc["tracked"].append(theirs)
+                path.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+                return result
+            if args[:2] == ("rebase", "--autostash"):
+                # another session's Edit tool (no clone lock) writes kb.json now;
+                # it sees HEAD's file, as carry_mapping left it
+                path = repo.root / "kb/kb.json"
+                doc = json.loads(path.read_text(encoding="utf-8"))
+                self.assertNotIn(self.A_ENTRY, doc["tracked"])
+                doc["tracked"].append(theirs)
+                path.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+            return real(repo, *args, **kwargs)
+        with mock.patch.object(collab.Repo, "_run", editor_writes):
+            self.ok(self.a, "sync")
+        text = (self.a / "kb/kb.json").read_text(encoding="utf-8")
+        self.assertNotIn("<<<<<<<", text)
+        entries = json.loads(text)["tracked"]
+        for entry in (other, theirs, self.A_ENTRY, self.C_ENTRY):
+            self.assertIn(entry, entries)
+        self.assertEqual(len(entries), len({json.dumps(e, sort_keys=True) for e in entries}))
+        self.assertFalse(self.backup().exists())
+        self.assertEqual(self.git(self.a, "rev-parse", "HEAD").strip(), self.remote_head())
+        self.assertEqual(self.git(self.a, "stash", "list"), "")
+        self.assertEqual(self.git(self.a, "diff", "--name-only", "--diff-filter=U"), "")
 
 
 class SyncWithoutPull(KbCase):

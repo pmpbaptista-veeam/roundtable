@@ -315,9 +315,13 @@ class Repo:
         tool that skips the clone lock) can rewrite FETCH_HEAD with several
         lines between pull's fetch and its rebase: "Cannot rebase onto
         multiple branches". The rebase here reads the remote-tracking ref."""
+        self.recover_kb_drafts()
         fetch = self._run("fetch", "--quiet", network=True)
         if fetch.returncode != 0:
             return fetch.stderr.strip() or "git fetch failed"
+        if self._ok("merge-base", "--is-ancestor", "@{u}", "HEAD"):
+            return None   # nothing came in: no rebase, kb.json and the drafts untouched
+        # only the rebase is inside carry_mapping's window (see kb.py)
         carry = (kbm.carry_mapping(self.root, self.git_dir)
                  if (self.root / kbm.MAPPING_PATH).is_file() else contextlib.nullcontext())
         with carry:
@@ -328,6 +332,17 @@ class Repo:
             self._run("rebase", "--abort",
                       timeout=HOOK_CLEANUP_TIMEOUT if kbm._deadline is not None else None)
         return result.stderr.strip() or "git rebase failed"
+
+    def recover_kb_drafts(self) -> str:
+        """Restore kb.json drafts an interrupted sync left in its backup. The
+        caller holds the clone lock, so no live sync owns that backup."""
+        if not kbm.mapping_backup_path(self.git_dir).is_file():
+            return ""
+        outcome = kbm.recover_mapping(self.root, self.git_dir)
+        if outcome == "restored":
+            print("kb: restored the kb.json drafts an interrupted sync had set aside "
+                  f"({kbm.mapping_backup_path(self.git_dir)})", file=sys.stderr)
+        return outcome
 
     def sync(self):
         if not self._has_remote:
@@ -2195,6 +2210,7 @@ def kb_update(args):
 
 
 def _kb_update_locked(repo: Repo, args, sections):
+    repo.recover_kb_drafts()     # before anything reads kb.json (also when not syncing)
     # start from the team's latest kb/ (--autostash carries every agent's
     # drafts over), so the commit below builds on as recent a HEAD as possible
     repo.sync()
@@ -2458,6 +2474,26 @@ def kb_doctor(args):
         stale = [s.name for s in kbm.list_sections(kb_dir) if s.last_verified is None
                  or (today - s.last_verified).days > kbm.STALE_DAYS]
         row("stale sections", "WARN" if stale else "OK", ", ".join(stale) or "none")
+        # kb.json drafts a killed sync set aside: restore them (under the lock,
+        # so a sync that is running now keeps its own backup)
+        backup = kbm.mapping_backup_path(repo.git_dir)
+        if backup.is_file():
+            try:
+                with repo.lock(wait=3):
+                    outcome = repo.recover_kb_drafts()
+            except CloneBusy:
+                outcome = "busy"
+            if outcome == "restored":
+                row("kb.json draft backup", "WARN",
+                    "restored the drafts an interrupted sync had set aside")
+            elif outcome == "busy":
+                row("kb.json draft backup", "WARN",
+                    f"{backup} exists and the clone is busy: a sync may be running; "
+                    "rerun kb doctor")
+            elif outcome:
+                row("kb.json draft backup", "WARN",
+                    f"pending at {backup}: kb.json could not be merged by entry; fix "
+                    "kb/kb.json (valid JSON), then rerun kb doctor")
         # several agents may draft in one clone: one row per section's draft
         found = kbm.drafts(repo.root)
         if not found:

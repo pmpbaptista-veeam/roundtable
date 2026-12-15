@@ -210,8 +210,15 @@ only the named sections' work:
   through the autostash, untracked files are left in place, and `kb.json`
   drafts are carried over by entry (the file is set to HEAD's for the rebase
   and rebuilt from the new HEAD plus each draft's entries), so two drafts
-  appended at the same place never leave conflict markers. A copy waits in
-  `.git/roundtable-kb/kb.json.draft` while the rebase runs.
+  appended at the same place never leave conflict markers. Only the rebase
+  is inside that window (after the fetch), and a sync that brings nothing new
+  skips it and leaves `kb.json` untouched. While it runs, the drafts and the
+  HEAD they were taken from wait in `.git/roundtable-kb/kb.json.draft`; if
+  the process is killed there, the next sync, `kb update` or `kb doctor`
+  merges them back by entry onto the current `kb.json` and says so (doctor
+  shows a WARN row while a backup is pending). A write to `kb.json` by
+  someone else during the window (an editor takes no clone lock) is merged
+  in, not overwritten.
 - A failed push undoes only the command's own commit (`reset --soft` plus its
   paths in the index); the agent's edits and the other drafts all stay.
 
