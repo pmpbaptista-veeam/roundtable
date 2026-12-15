@@ -351,7 +351,11 @@ class Update(KbCase):
             self.a, "kb", "update", "--as", "ada", "--section", "conventions",
             "--source", "owner-confirmed", "--summary", "x").err)
         self.add_fact(self.a, "troubleshooting", "- g")
-        self.assertIn("other sections", self.fails(
+        # v1.5.4: another section's draft is left uncommitted, not refused
+        self.assertIn("left uncommitted (other drafts): troubleshooting", self.ok(
+            self.a, "kb", "update", "--as", "ada", "--section", "conventions",
+            "--source", "observed", "--summary", "x"))
+        self.assertIn("other drafts in this clone, left alone: troubleshooting", self.fails(
             self.a, "kb", "update", "--as", "ada", "--section", "conventions",
             "--source", "observed", "--summary", "x").err)
         self.assertIn("no section", self.fails(
@@ -1044,6 +1048,321 @@ class Matching(KbCase):
         self.assertIn("last_verified: 2026-01-02",
                       kbm.set_front_matter(text, "last_verified", "2026-01-02"))
         self.assertTrue(kbm.set_front_matter("body\n", "owner", "x").startswith("---\nowner: x"))
+
+
+class SharedCloneDrafts(KbCase):
+    """v1.5.4: agents A (ada), B (grace) and C (lin) share clone a. A and C
+    leave drafts uncommitted; B publishes only its own section."""
+
+    A_ENTRY = {"pattern": "gh/*.py", "section": "github-suite"}
+    B_ENTRY = {"pattern": "ado/*.py", "section": "ado-suite"}
+    C_ENTRY = {"pattern": "gl/*.py", "section": "gitlab-suite"}
+
+    def setUp(self):
+        super().setUp()
+        self.ok(self.a, "join", "--name", "lin", "--human", "sam.dev", "--topics", "ci")
+        self.init_kb()
+        for name in ("ado-suite", "gitlab-suite"):
+            self.make_section(self.a, name)
+        self.ok(self.a, "kb", "update", "--as", "ada", "--section", "ado-suite,gitlab-suite",
+                "--source", "own-change", "--summary", "two suites")
+        self.assert_team_state(self.a)
+
+    # -- helpers
+    def make_section(self, clone, name, summary="A suite."):
+        path = clone / "kb" / "sections" / name / "README.md"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"---\nsummary: {summary}\nlast_verified: {TODAY}\n---\n# {name}\n",
+                        encoding="utf-8")
+        return path
+
+    def add_entries(self, clone, *entries):
+        path = clone / "kb" / "kb.json"
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        doc["tracked"].extend(entries)
+        path.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+
+    def remote_file(self, rel):
+        done = subprocess.run(["git", "--git-dir", str(self.remote), "show", f"main:{rel}"],
+                              capture_output=True, text=True)
+        return done.stdout if done.returncode == 0 else None
+
+    def remote_entries(self):
+        return json.loads(self.remote_file("kb/kb.json"))["tracked"]
+
+    def drafts_of_a_and_c(self):
+        """A: a new section (two files, untracked), an edit to an existing
+        section, a kb.json entry. C: an edit to its section, a kb.json entry."""
+        self.make_section(self.a, "github-suite", "GitHub suite draft.")
+        (self.a / "kb/sections/github-suite/runs.md").write_text("- detail\n", encoding="utf-8")
+        self.add_fact(self.a, "conventions", "- a's draft fact")
+        self.add_fact(self.a, "gitlab-suite", "- c's draft fact")
+        self.add_entries(self.a, self.A_ENTRY, self.C_ENTRY)
+
+    def snapshot(self):
+        files = ["kb/sections/github-suite/README.md", "kb/sections/github-suite/runs.md",
+                 "kb/sections/conventions/README.md", "kb/sections/gitlab-suite/README.md"]
+        return {f: (self.a / f).read_bytes() for f in files}
+
+    def b_edits(self):
+        self.add_fact(self.a, "ado-suite", "- b's fact")
+        self.add_entries(self.a, self.B_ENTRY)
+
+    def b_update(self, ok=True):
+        argv = ("kb", "update", "--as", "grace", "--section", "ado-suite",
+                "--source", "own-change", "--summary", "b's fact")
+        return self.ok(self.a, *argv) if ok else self.fails(self.a, *argv)
+
+    def wt_entries(self):
+        return json.loads((self.a / "kb/kb.json").read_text(encoding="utf-8"))["tracked"]
+
+    def assert_only_b_published(self):
+        self.assertIn("- b's fact", self.remote_file("kb/sections/ado-suite/README.md"))
+        self.assertIsNone(self.remote_file("kb/sections/github-suite/README.md"))
+        self.assertNotIn("a's draft fact", self.remote_file("kb/sections/conventions/README.md"))
+        self.assertNotIn("c's draft fact", self.remote_file("kb/sections/gitlab-suite/README.md"))
+        entries = self.remote_entries()
+        self.assertIn(self.B_ENTRY, entries)
+        self.assertNotIn(self.A_ENTRY, entries)
+        self.assertNotIn(self.C_ENTRY, entries)
+        self.assertIn("ado-suite: b's fact", self.remote_file("kb/CHANGELOG.md"))
+
+    def assert_drafts_kept(self, snap):
+        self.assertEqual(self.snapshot(), snap)          # byte for byte
+        entries = self.wt_entries()
+        for entry in (self.A_ENTRY, self.C_ENTRY):
+            self.assertIn(entry, entries)
+        status = self.git(self.a, "status", "--porcelain", "--untracked-files=all", "kb/")
+        self.assertIn("?? kb/sections/github-suite/README.md", status)
+        self.assertIn(" M kb/sections/conventions/README.md", status)
+        self.assertIn(" M kb/sections/gitlab-suite/README.md", status)
+        self.assertEqual(self.git(self.a, "diff", "--cached", "--name-only"), "")
+        self.assertEqual(self.git(self.a, "stash", "list"), "")
+
+    # -- tests
+    def test_b_publishes_only_its_section(self):
+        self.drafts_of_a_and_c()
+        self.b_edits()
+        snap = self.snapshot()
+        out = self.b_update()
+        self.assertIn("pushed", out)
+        self.assertIn("left uncommitted (other drafts): conventions, github-suite, "
+                      "gitlab-suite", out)
+        self.assert_only_b_published()
+        self.assert_drafts_kept(snap)
+        self.assertIn(self.B_ENTRY, self.wt_entries())
+        status = self.git(self.a, "status", "--porcelain", "kb/")
+        self.assertNotIn("ado-suite", status)
+        self.assertNotIn("CHANGELOG", status)
+        self.assertEqual(self.git(self.a, "rev-parse", "HEAD").strip(), self.remote_head())
+
+    def test_concurrent_push_forces_a_rebase_in_between(self):
+        self.ok(self.b, "sync")
+        self.drafts_of_a_and_c()
+        self.b_edits()
+        snap = self.snapshot()
+        # another machine publishes a fact and a kb.json entry first
+        other = {"pattern": "ts/*.md", "section": "troubleshooting"}
+        self.add_fact(self.b, "troubleshooting", "- fact from clone b")
+        self.add_entries(self.b, other)
+        self.ok(self.b, "kb", "update", "--as", "ada", "--section", "troubleshooting",
+                "--source", "observed", "--summary", "clone b")
+        with self.stale():                      # a acts on its old view: the push is rejected
+            self.b_update()
+        self.assert_only_b_published()
+        self.assertIn(other, self.remote_entries())
+        self.assertIn("troubleshooting: clone b", self.remote_file("kb/CHANGELOG.md"))
+        self.assert_drafts_kept(snap)
+        entries = self.wt_entries()
+        self.assertIn(other, entries)
+        self.assertIn(self.B_ENTRY, entries)
+        self.assertIn("- fact from clone b", (self.a / "kb/sections/troubleshooting/README.md")
+                      .read_text(encoding="utf-8"))
+        self.assertEqual(self.git(self.a, "rev-parse", "HEAD").strip(), self.remote_head())
+
+    def test_sync_carries_kb_json_drafts_over_by_entry(self):
+        """Two drafts appended at the same place in kb.json: a text merge
+        would conflict, the sync merges by entry."""
+        self.ok(self.b, "sync")
+        self.drafts_of_a_and_c()
+        other = {"pattern": "ts/*.md", "section": "troubleshooting"}
+        self.add_fact(self.b, "troubleshooting", "- fact from clone b")
+        self.add_entries(self.b, other)
+        self.ok(self.b, "kb", "update", "--as", "ada", "--section", "troubleshooting",
+                "--source", "observed", "--summary", "clone b")
+        self.ok(self.a, "sync")
+        text = (self.a / "kb/kb.json").read_text(encoding="utf-8")
+        self.assertNotIn("<<<<<<<", text)
+        entries = json.loads(text)["tracked"]
+        for entry in (other, self.A_ENTRY, self.C_ENTRY):
+            self.assertIn(entry, entries)
+        self.assertEqual(self.git(self.a, "rev-parse", "HEAD").strip(), self.remote_head())
+        self.assertFalse((self.a / ".git/roundtable-kb/kb.json.draft").exists())
+
+    def test_failed_push_and_undo_keep_everything(self):
+        self.drafts_of_a_and_c()
+        self.b_edits()
+        snap = self.snapshot()
+        b_readme = (self.a / "kb/sections/ado-suite/README.md").read_bytes()
+        mapping = (self.a / "kb/kb.json").read_bytes()
+        log = self.changelog(self.a)
+        head = self.remote_head()
+        self.reject_pushes()
+        result = self.b_update(ok=False)
+        self.assertIn("still in the working tree", result.err)
+        self.assert_drafts_kept(snap)
+        self.assertEqual((self.a / "kb/kb.json").read_bytes(), mapping)
+        self.assertEqual((self.a / "kb/sections/ado-suite/README.md").read_bytes(), b_readme)
+        self.assertEqual(self.changelog(self.a), log)
+        self.assertEqual(self.git(self.a, "rev-parse", "HEAD").strip(), head)
+        self.assertEqual(self.remote_head(), head)
+        # pushes work again: the same command publishes B's work alone
+        (self.remote / "hooks" / "pre-receive").unlink()
+        self.b_update()
+        self.assert_only_b_published()
+        self.assert_drafts_kept(snap)
+
+    def test_invalid_draft_in_another_section_does_not_block(self):
+        self.ok(self.a, "kb", "hooks", "install")   # the git hooks validate the commit too
+        self.drafts_of_a_and_c()
+        path = self.a / "kb/sections/github-suite/README.md"
+        path.write_text("# no front matter\n- key AKIA" + "D" * 16 + "\n", encoding="utf-8")
+        self.add_fact(self.a, "conventions", "- token ghp_" + "b" * 36)
+        self.assertIn("error", self.fails(self.a, "kb", "validate").out)  # the clone is broken
+        self.b_edits()
+        out = self.b_update()
+        self.assertIn("pushed", out)
+        self.assert_only_b_published()
+        self.assertIn("AKIA", path.read_text(encoding="utf-8"))           # A's draft is untouched
+
+    def test_entries_for_an_unpublished_section_are_never_committed(self):
+        self.drafts_of_a_and_c()
+        self.add_fact(self.a, "ado-suite", "- b's fact")
+        stray = {"pattern": "ado/gh-*.py", "section": "github-suite"}  # B's, pointing at A's draft
+        self.add_entries(self.a, self.B_ENTRY, stray)
+        out = self.b_update()
+        self.assertIn("github-suite", out.split("left uncommitted (other drafts):")[1])
+        entries = self.remote_entries()
+        self.assertIn(self.B_ENTRY, entries)
+        self.assertNotIn(stray, entries)
+        self.assertIn(stray, self.wt_entries())
+        for problem in self.problems_of_remote():
+            self.assertNotEqual(problem.level, "error", problem)
+
+    def problems_of_remote(self):
+        check = self.clone("check")
+        return kbm.validate(check, date(2026, 8, 20))
+
+    def test_mapping_publish_unit(self):
+        head = json.dumps({"version": 1, "tracked": [self.C_ENTRY, self.A_ENTRY]}, indent=2) + "\n"
+        moved = dict(self.B_ENTRY, pattern="ado/**/*.py")
+        work = json.dumps({"version": 1, "tracked": [self.A_ENTRY, moved, self.B_ENTRY,
+                                                     {"pattern": "x", "section": "other"}]})
+        text, others = kbm.mapping_publish(head, work, ["ado-suite", "gitlab-suite"])
+        self.assertEqual(json.loads(text)["tracked"], [self.A_ENTRY, moved, self.B_ENTRY])
+        self.assertTrue(text.endswith("}\n"))
+        self.assertEqual(others, ["other"])
+        self.assertEqual(kbm.mapping_publish(head, "{oops", ["ado-suite"]), (None, ["kb.json"]))
+        self.assertEqual(kbm.mapping_publish(head, head, ["ado-suite"]), (None, []))
+
+    def test_doctor_and_show_list_drafts_with_their_age(self):
+        self.drafts_of_a_and_c()
+        old = time.time() - 30 * 3600
+        for f in (self.a / "kb/sections/github-suite").iterdir():
+            os.utime(f, (old, old))
+        out = self.ok(self.a, "kb", "doctor", "--as", "grace")
+        line = next(l for l in out.splitlines() if "draft github-suite" in l)
+        self.assertTrue(line.startswith("WARN"), line)
+        self.assertIn("uncommitted for 30h", line)
+        line = next(l for l in out.splitlines() if "draft gitlab-suite" in l)
+        self.assertTrue(line.startswith("OK"), line)
+        self.assertIn("uncommitted for 0m", line)
+        self.assertIn("draft conventions", out)
+        self.assertIn("github-suite (30h)", self.ok(self.a, "kb", "show"))
+        self.ok(self.a, "kb", "update", "--as", "ada", "--section", "conventions,github-suite",
+                "--source", "own-change", "--summary", "a's drafts")
+        out = self.ok(self.a, "kb", "doctor", "--as", "grace")
+        self.assertNotIn("draft github-suite", out)
+        self.assertIn("draft gitlab-suite", out)
+
+    def test_reminders_stay_with_the_agent_whose_draft_it_is(self):
+        self.track_release()
+        self.hook(self.a, "SessionStart", "ada", session_id="sa")
+        self.hook(self.a, "SessionStart", "grace", session_id="sb",
+                  cwd=str(self.tmp))                      # B works elsewhere
+        (self.proj / "scripts" / "release.sh").write_text("v2\n", encoding="utf-8")
+        self.hook(self.a, "PostToolUse", "ada", session_id="sa", tool_name="Edit",
+                  tool_input={"file_path": "scripts/release.sh"})
+        self.assertEqual(self.hook(self.a, "Stop", "ada", session_id="sa")["decision"], "block")
+        self.add_fact(self.a, "conventions", "- release.sh is v2")
+        self.reject_pushes()
+        self.fails(self.a, "kb", "update", "--as", "ada", "--section", "conventions",
+                   "--source", "own-change", "--summary", "v2")
+        (self.remote / "hooks" / "pre-receive").unlink()
+        self.b_edits()
+        self.b_update()                               # B's success is not A's
+        self.assertIsNone(self.hook(self.a, "Stop", "grace", session_id="sb",
+                                    cwd=str(self.tmp)))
+        out = self.hook(self.a, "Stop", "ada", session_id="sa")
+        self.assertEqual(out["decision"], "block")
+        self.assertIn("did not reach the team", out["reason"])
+        self.assertIn("conventions", out["reason"])
+        self.assertIsNone(self.hook(self.a, "Stop", "grace", session_id="sb",
+                                    cwd=str(self.tmp)))
+
+
+class SyncWithoutPull(KbCase):
+    """`Cannot rebase onto multiple branches`: git pull reads .git/FETCH_HEAD,
+    which a concurrent fetch can rewrite between pull's fetch and its rebase."""
+
+    def git_calls(self, fn):
+        calls = []
+        real = kbm.run
+
+        def recording(command, *a, **k):
+            if command and command[0] == "git":
+                args = command[3:] if command[1:2] == ["-C"] else command[1:]
+                calls.append(args[0] if args else "")
+            return real(command, *a, **k)
+        with mock.patch.object(kbm, "run", recording):
+            fn()
+        return calls
+
+    def test_sync_fetches_and_rebases_never_pulls(self):
+        self.ok(self.b, "sync")
+        qid = self.ask(self.a, "ada", "grace")
+        calls = self.git_calls(lambda: self.ok(self.b, "sync"))
+        self.assertNotIn("pull", calls)
+        self.assertIn("fetch", calls)
+        self.assertIn("rebase", calls)
+        self.assertTrue(list((self.b / "inbox").glob(f"*/{qid}.md")))
+        self.init_kb()
+        self.add_fact(self.a, "conventions", "- f")
+        calls = self.git_calls(lambda: self.ok(
+            self.a, "kb", "update", "--as", "ada", "--section", "conventions",
+            "--source", "observed", "--summary", "f"))
+        self.assertNotIn("pull", calls)
+
+    def test_sync_ignores_a_fetch_head_rewritten_by_another_process(self):
+        self.ok(self.b, "sync")
+        qid = self.ask(self.a, "ada", "grace")
+        self.git(self.a, "push", "-q", "origin", "main:other")
+        real = collab.Repo._run
+
+        def racing(repo, *args, **kwargs):
+            result = real(repo, *args, **kwargs)
+            if args and args[0] == "fetch":
+                # another process's `git fetch origin main other` lands now
+                helpers.git_run(repo.root, "fetch", "-q", "origin", "main", "other")
+                lines = (repo.git_dir / "FETCH_HEAD").read_text().splitlines()
+                self.assertEqual(sum("not-for-merge" not in l for l in lines), 2)
+            return result
+        with mock.patch.object(collab.Repo, "_run", racing):
+            result = self.run_cli(self.b, "sync")
+        self.assertEqual(result.code, 0, result.err)
+        self.assertNotIn("multiple branches", result.err)
+        self.assertNotIn("sync failed", result.err)
+        self.assertTrue(list((self.b / "inbox").glob(f"*/{qid}.md")))
 
 
 if __name__ == "__main__":

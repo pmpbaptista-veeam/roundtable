@@ -28,6 +28,7 @@ this tool implements. Subcommands:
 """
 
 import argparse
+import contextlib
 import json
 import os
 import random
@@ -35,6 +36,7 @@ import re
 import string
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -259,7 +261,7 @@ class clone_lock:
 # left, and the cleanup after a timeout (rebase --abort) gets its own few
 # seconds, so the hook ends before Claude Code kills it.
 HOOK_BUDGET_SECONDS = 22
-HOOK_NETWORK_TIMEOUT = 20   # pull, push
+HOOK_NETWORK_TIMEOUT = 20   # fetch, push
 HOOK_LOCAL_TIMEOUT = 10     # everything else
 HOOK_CLEANUP_TIMEOUT = 5
 
@@ -305,14 +307,27 @@ class Repo:
         return self._run(*args).returncode == 0
 
     def _pull_rebase(self):
-        """pull --rebase, never leaving the clone mid-rebase; git's error text or None."""
-        result = self._run("pull", "--rebase", "--autostash", "--quiet", network=True)
-        if result.returncode == 0:
-            return None
-        # a timed-out pull may have died mid-rebase: always give the abort time
-        self._run("rebase", "--abort",
-                  timeout=HOOK_CLEANUP_TIMEOUT if kbm._deadline is not None else None)
-        return result.stderr.strip() or "git pull --rebase failed"
+        """fetch, then rebase onto the upstream branch with --autostash, never
+        leaving the clone mid-rebase; git's error text or None.
+
+        Not `git pull`: pull rebases onto what .git/FETCH_HEAD lists, and a
+        concurrent fetch in another process (an editor, a plain `git pull`, a
+        tool that skips the clone lock) can rewrite FETCH_HEAD with several
+        lines between pull's fetch and its rebase: "Cannot rebase onto
+        multiple branches". The rebase here reads the remote-tracking ref."""
+        fetch = self._run("fetch", "--quiet", network=True)
+        if fetch.returncode != 0:
+            return fetch.stderr.strip() or "git fetch failed"
+        carry = (kbm.carry_mapping(self.root, self.git_dir)
+                 if (self.root / kbm.MAPPING_PATH).is_file() else contextlib.nullcontext())
+        with carry:
+            result = self._run("rebase", "--autostash", "--quiet", "@{u}")
+            if result.returncode == 0:
+                return None
+            # a timed-out rebase may have died midway: always give the abort time
+            self._run("rebase", "--abort",
+                      timeout=HOOK_CLEANUP_TIMEOUT if kbm._deadline is not None else None)
+        return result.stderr.strip() or "git rebase failed"
 
     def sync(self):
         if not self._has_remote:
@@ -1359,7 +1374,8 @@ def _cmd_hook(args):
                        "session's context budget: read the team overview with "
                        "`collab.py kb show`.")
     elif kb_dir and event == "Stop":
-        kb_text = _kb_safely(kbm.stop_reason, repo.root, repo.git_dir, payload, default="")
+        kb_text = _kb_safely(kbm.stop_reason, repo.root, repo.git_dir, payload, me,
+                             default="")
     text = "\n\n".join(t for t in (message, kb_text) if t)
     if not text:
         return
@@ -1903,9 +1919,12 @@ def _decision_metas(repo: Repo) -> dict:
     return out
 
 
-def _kb_validate(repo: Repo, secrets_files=None):
+def _kb_validate(repo: Repo, secrets_files=None, root=None):
+    """Validate kb/ under `root` (default: the clone's working tree); roster
+    and decisions always come from the clone."""
     files = list(secrets_files or []) + kbm.secrets_files_from_env()
-    return kbm.validate(repo.root, now().date(), known_secrets=kbm.load_known_secrets(files),
+    return kbm.validate(root or repo.root, now().date(),
+                        known_secrets=kbm.load_known_secrets(files),
                         roster=_roster(repo), decisions=_decision_metas(repo))
 
 
@@ -1963,6 +1982,10 @@ def kb_show(args):
     kb_dir = _kb_dir_or_die(repo)
     if not args.section:
         print(kbm.build_context(repo.root, now().date(), budget=10 ** 9))
+        found = kbm.drafts(repo.root)
+        if found:
+            print("\nUncommitted drafts in this clone (not yet in the team's KB): "
+                  + ", ".join(f"{d.name} ({kbm.format_age(d.age)})" for d in found))
         return
     section = kbm.find_section(kb_dir, args.section)
     if not section:
@@ -2089,17 +2112,91 @@ def _overview_approval(repo: Repo, args):
     return approver, "out-of-band", None
 
 
+def _kb_plan(repo: Repo, sections) -> dict:
+    """Split the clone's uncommitted kb/ work into what `kb update --section
+    <sections>` publishes and what it leaves to other agents. Returns
+    {"paths": working-tree paths to commit, "mapping": kb.json text to commit
+    or None, "others": names of the drafts left uncommitted}."""
+    changed = _kb_changes(repo)
+    prefix = f"{kbm.KB_DIRNAME}/{kbm.SECTIONS_DIR}/"
+    overview = f"{kbm.KB_DIRNAME}/{kbm.OVERVIEW_FILE}"
+    attrs = f"{kbm.KB_DIRNAME}/{kbm.ATTRIBUTES_FILE}"
+    named = set(sections)
+    paths, others = set(), set()
+    for p in changed:
+        if p.startswith(prefix) and "/" in p[len(prefix):]:
+            name = p[len(prefix):].split("/", 1)[0]
+            (paths.add(p) if name in named else others.add(name))
+        elif p == overview:
+            (paths.add(p) if "overview" in named else others.add("overview"))
+        elif p == attrs:
+            # ours to commit only while HEAD lacks the union line (see _kb_ensure_union)
+            head = kbm.head_text(repo.root, attrs) or ""
+            if kbm.UNION_LINE not in head.splitlines():
+                paths.add(p)
+            else:
+                others.add(kbm.ATTRIBUTES_FILE)
+        elif p in (kbm.MAPPING_PATH, f"{kbm.KB_DIRNAME}/{kbm.CHANGELOG_FILE}"):
+            continue
+        else:
+            others.add(p[len(kbm.KB_DIRNAME) + 1:])
+    mapping, left = None, []
+    if kbm.MAPPING_PATH in changed:
+        mapping, left = kbm.mapping_publish(kbm.head_text(repo.root, kbm.MAPPING_PATH),
+                                            kbm.read_text(repo.root / kbm.MAPPING_PATH)
+                                            if (repo.root / kbm.MAPPING_PATH).exists()
+                                            else None, sections)
+    return {"paths": paths, "mapping": mapping, "others": sorted(others | set(left))}
+
+
+def _kb_commit_tree(repo: Repo, index: Path, paths, blobs: dict):
+    """Fill the temporary index `index` with HEAD plus `paths` (from the
+    working tree) and `blobs` ({path: text}); returns its environment. The
+    clone's own index and working tree are not touched, so other agents'
+    drafts are neither staged nor committed."""
+    env = dict(os.environ, GIT_INDEX_FILE=str(index))
+    done = repo._run("read-tree", "HEAD", env=env)
+    if done.returncode != 0:
+        die(f"git read-tree failed: {done.stderr.strip()}")
+    if paths:
+        done = repo._run("add", "-A", "--", *sorted(paths), env=env)
+        if done.returncode != 0:
+            die(f"git add failed: {done.stderr.strip()}")
+    for path, text in sorted(blobs.items()):
+        sha = repo._run("hash-object", "-w", "--stdin", input_text=text).stdout.strip()
+        done = repo._run("update-index", "--add", "--cacheinfo", f"100644,{sha},{path}",
+                         env=env)
+        if not sha or done.returncode != 0:
+            die(f"git update-index failed for {path}: {done.stderr.strip()}")
+    return env
+
+
+def _kb_validate_index(repo: Repo, env: dict, secrets_files=None):
+    """Validator problems of kb/ as the temporary index holds it: HEAD plus
+    what this command commits, without other agents' uncommitted drafts."""
+    with tempfile.TemporaryDirectory(prefix="roundtable-kb-") as tmp:
+        if not kbm.export_kb(repo.root, Path(tmp), env=env):
+            die("could not read the commit's kb/ files back from git to validate them")
+        return _kb_validate(repo, secrets_files, root=Path(tmp))
+
+
 def kb_update(args):
     repo = open_repo(args)
-    kb_dir = _kb_dir_or_die(repo)
+    _kb_dir_or_die(repo)
     me = repo.load_agent(args.as_name)
     if not me or me.get("status") != "active":
         die(f"'{args.as_name}' is not an active agent — run join first")
     sections = [s.strip() for s in args.section.split(",") if s.strip()]
     if args.source == "owner-confirmed" and not args.confirmed_by:
         die("--source owner-confirmed needs --confirmed-by <owner handle>: who said yes")
-    # start from the team's latest kb/ (--autostash carries the edits over),
-    # so the commit below rebases onto as little as possible
+    # one kb update at a time in a clone: agents sharing it take turns
+    with repo.lock():
+        _kb_update_locked(repo, args, sections)
+
+
+def _kb_update_locked(repo: Repo, args, sections):
+    # start from the team's latest kb/ (--autostash carries every agent's
+    # drafts over), so the commit below builds on as recent a HEAD as possible
     repo.sync()
     conflicted = _kb_unmerged(repo)
     if conflicted:
@@ -2113,33 +2210,22 @@ def kb_update(args):
             die(f"no section '{name}' — create kb/sections/{name}/README.md with "
                 "summary and last_verified front matter first")
     by = args.confirmed_by or args.as_name
-    changed = _kb_changes(repo)
-    if not changed:
-        die("no uncommitted change under kb/ — edit the section first, then run kb update")
-    prefix = f"{kbm.KB_DIRNAME}/{kbm.SECTIONS_DIR}/"
-    allowed = {f"{prefix}{name}/" for name in sections}
-    stray = [p for p in changed
-             if p.startswith(prefix) and not any(p.startswith(a) for a in allowed)]
-    if stray:
-        die("uncommitted changes in other sections: " + ", ".join(stray)
-            + " — name them in --section, or leave them to whoever made them")
-    other = [p for p in changed if not p.startswith(prefix) and p not in (
-        f"{kbm.KB_DIRNAME}/{kbm.OVERVIEW_FILE}", f"{kbm.KB_DIRNAME}/{kbm.CHANGELOG_FILE}",
-        f"{kbm.KB_DIRNAME}/{kbm.MAPPING_FILE}", f"{kbm.KB_DIRNAME}/{kbm.ATTRIBUTES_FILE}")]
-    if other:
-        die("unexpected uncommitted files under kb/: " + ", ".join(other))
+    plan = _kb_plan(repo, sections)
+    if not plan["paths"] and plan["mapping"] is None:
+        left = (" (other drafts in this clone, left alone: " + ", ".join(plan["others"])
+                + ")") if plan["others"] else ""
+        die(f"no uncommitted change under kb/ for {', '.join(sections)}{left} — edit the "
+            "section first, then run kb update")
     overview = f"{kbm.KB_DIRNAME}/{kbm.OVERVIEW_FILE}"
-    approval = _overview_approval(repo, args) if overview in changed else None
+    approval = _overview_approval(repo, args) if overview in plan["paths"] else None
     today = now().date().isoformat()
-    paths = set(changed)
-    paths.update(_kb_ensure_union(repo))
+    added_attrs = _kb_ensure_union(repo)
     for name in sections:
         section = kbm.find_section(kb_dir, name)
         if section:
             text = section.path.read_text(encoding="utf-8")
             section.path.write_text(kbm.set_front_matter(text, "last_verified", today),
                                     encoding="utf-8")
-            paths.add(kbm.rel(repo.root, section.path))
     detail = [args.why] if args.why else []
     detail += [f"source: {args.source}", f"by: {by}"]
     if args.question:
@@ -2153,49 +2239,101 @@ def kb_update(args):
         message += f"\n\n{kbm.OVERVIEW_TRAILER}: {human}\nKB-Overview-Approval: {how}"
         if relay:
             message += f"\nKB-Overview-Relayed-By: {relay}"
-    changelog = kb_dir / kbm.CHANGELOG_FILE
-    log = changelog.read_text(encoding="utf-8") if changelog.exists() else "# Changelog\n"
-    if not log.endswith("\n"):
-        log += "\n"
+    changelog_rel = f"{kbm.KB_DIRNAME}/{kbm.CHANGELOG_FILE}"
     line = f"- {today} {', '.join(sections)}: {summary} ({', '.join(detail)})\n"
-    changelog.write_text(log + line, encoding="utf-8")
-    paths.add(kbm.rel(repo.root, changelog))
+    author = dict(GIT_AUTHOR_NAME=f"roundtable:{args.as_name}",
+                  GIT_AUTHOR_EMAIL=f"{args.as_name}@roundtable.local")
+    index = repo.git_dir / f"roundtable-kb-index-{os.getpid()}"
 
-    def drop_line():
-        # take our own changelog line back out (the edits and last_verified stay)
-        text = kbm.read_text(changelog)
-        cut = text.rfind(line)
-        if cut >= 0:
-            changelog.write_text(text[:cut] + text[cut + len(line):], encoding="utf-8")
-
-    problems = _kb_validate(repo, args.secrets_file)
-    if any(p.level == "error" for p in problems):
-        _print_problems(problems)
-        drop_line()
-        die("the KB does not validate — nothing committed. Fix the errors above and "
-            "run kb update again.")
-
-    def recheck():
-        # the rebase brought in teammates' kb/ changes: validate the result again
-        late = [p for p in _kb_validate(repo, args.secrets_file) if p.level == "error"]
-        if late:
-            return ("the KB does not validate after merging teammates' changes",
-                    "\n".join(f"{p.level}: {p.path}: {p.message}" for p in late), 1)
-        return None
-
-    try:
-        repo.commit_push([repo.root / p for p in sorted(paths)], message, args.as_name,
-                         recheck=recheck, keep_edits=True)
-    except SystemExit:
-        drop_line()
-        _kb_safely(kbm.record_failed_update, repo.git_dir, sections, summary)
+    def failed(text: str, code: int = 1):
+        _kb_safely(kbm.record_failed_update, repo.git_dir, sections, summary, args.as_name)
+        print(text, file=sys.stderr)
         print("kb update did not reach the team: your kb/ edits are still in the working "
               "tree. Fix what the error above says, then run the same kb update again.",
               file=sys.stderr)
-        raise
-    _kb_safely(kbm.clear_failed_update, repo.git_dir)
+        sys.exit(code)
+
+    problems = []
+    try:
+        for attempt in range(3):
+            if attempt:
+                plan = _kb_plan(repo, sections)
+            log = kbm.head_text(repo.root, changelog_rel) or "# Changelog\n"
+            if not log.endswith("\n"):
+                log += "\n"
+            blobs = {changelog_rel: log + line}
+            if plan["mapping"] is not None:
+                blobs[kbm.MAPPING_PATH] = plan["mapping"]
+            paths = set(plan["paths"]) | set(added_attrs)
+            env = _kb_commit_tree(repo, index, paths, blobs)
+            problems = _kb_validate_index(repo, env, args.secrets_file)
+            errors = [p for p in problems if p.level == "error"]
+            if errors and not attempt:
+                _print_problems(problems)
+                die("the KB does not validate — nothing committed. Fix the errors above and "
+                    "run kb update again.")
+            if errors:
+                failed("error: the KB does not validate after merging teammates' changes — "
+                       "your change was NOT recorded; your edits are still in the working "
+                       "tree, uncommitted: nothing is lost.\n"
+                       + "\n".join(f"{p.level}: {p.path}: {p.message}" for p in errors))
+            result = repo._run("commit", "--quiet", "-m", message,
+                               env=dict(env, **author))
+            if result.returncode != 0:
+                die(f"git commit failed: {result.stderr.strip() or result.stdout.strip()}")
+            committed = [n for n in repo._git(
+                "diff-tree", "--root", "--no-commit-id", "--name-only", "-r", "-z",
+                "--no-renames", "HEAD", check=False).split("\0") if n]
+            # the clone's index follows HEAD for what we committed, nothing else
+            repo._run("reset", "-q", "--", *committed)
+            if not repo._has_remote:
+                break
+            if repo._run("push", "--quiet", network=True).returncode == 0:
+                break
+            # undo our commit only (soft + our paths): the working tree keeps
+            # our edits and every other agent's drafts as they are
+            repo._run("reset", "--quiet", "--soft", "HEAD~1")
+            repo._run("reset", "-q", "--", *committed)
+            # a kb/.gitattributes we created is untracked again: a teammate's
+            # push may bring the same file, which the rebase must not refuse
+            for rel in added_attrs:
+                if repo._run("ls-files", "--error-unmatch", "--", rel).returncode != 0:
+                    try:
+                        (repo.root / rel).unlink()
+                    except OSError:
+                        pass
+            error = repo._pull_rebase()
+            added_attrs = _kb_ensure_union(repo)
+            if error:
+                failed("error: a concurrent write to the same file won the race "
+                       f"({error}) — your change was undone; your edits are still in the "
+                       "working tree, uncommitted: nothing is lost; sync and re-check "
+                       "before retrying")
+            if _kb_unmerged(repo):
+                failed("error: the sync after a rejected push left conflicts in kb/: "
+                       + ", ".join(_kb_unmerged(repo)))
+        else:
+            failed("error: push failed after 3 retries — your change was undone; your "
+                   "edits are still in the working tree, uncommitted: nothing is lost; "
+                   "report this to your human")
+    finally:
+        try:
+            index.unlink()
+        except OSError:
+            pass
+    # the working tree's changelog gets the line the commit added
+    changelog = repo.root / changelog_rel
+    text = kbm.read_text(changelog)
+    if text:
+        text = (text if text.endswith("\n") else text + "\n") + line
+    else:
+        text = kbm.head_text(repo.root, changelog_rel) or line
+    changelog.write_text(text, encoding="utf-8")
+    _kb_safely(kbm.clear_failed_update, repo.git_dir, args.as_name, sections)
     where = "pushed" if repo._has_remote else "committed (no remote)"
     print(f"kb updated: {', '.join(sections)} — {summary} — {where}")
+    if plan["others"]:
+        print(f"left uncommitted (other drafts): {', '.join(plan['others'])}")
     for p in problems:
         print(f"{p.level}: {p.path}: {p.message}", file=sys.stderr)
 
@@ -2320,9 +2458,16 @@ def kb_doctor(args):
         stale = [s.name for s in kbm.list_sections(kb_dir) if s.last_verified is None
                  or (today - s.last_verified).days > kbm.STALE_DAYS]
         row("stale sections", "WARN" if stale else "OK", ", ".join(stale) or "none")
-        pending = _kb_changes(repo)
-        row("uncommitted kb edits", "WARN" if pending else "OK",
-            (", ".join(pending) + " — run kb update") if pending else "none")
+        # several agents may draft in one clone: one row per section's draft
+        found = kbm.drafts(repo.root)
+        if not found:
+            row("uncommitted kb drafts", "OK", "none")
+        for d in found:
+            old = d.age > kbm.DRAFT_WARN_SECONDS
+            row(f"draft {d.name}", "WARN" if old else "OK",
+                f"uncommitted for {kbm.format_age(d.age)} ({len(d.files)} file(s))"
+                + (f" — its author publishes it with kb update --section {d.name}, or "
+                   "drops it" if old else ""))
         if repo._has_remote:
             ahead = kbm.git(repo.root, "rev-list", "--count", "@{upstream}..HEAD", "--",
                             kbm.KB_DIRNAME + "/")
@@ -2399,14 +2544,26 @@ def kb_git_hook(args):
                   "--overview-approved-by <human> …`.", file=sys.stderr)
             sys.exit(1)
         return
+    # validate what the commit or the push holds, not the working tree: other
+    # agents sharing the clone may have unfinished drafts there
     if args.kind == "pre-commit":
-        touched = kbm.staged_touches_kb(repo.root)
+        if not kbm.staged_touches_kb(repo.root):
+            return
+        trees = [None]                       # the index git is committing
     else:
         stdin = "" if sys.stdin.isatty() else sys.stdin.read()
-        touched = kbm.push_touches_kb(repo.root, stdin)
-    if not touched:
-        return
-    errors = [p for p in _kb_validate(repo) if p.level == "error"]
+        if not kbm.push_touches_kb(repo.root, stdin):
+            return
+        trees = [parts[1] for parts in (l.split() for l in stdin.splitlines())
+                 if len(parts) == 4 and set(parts[1]) != {"0"}]
+    errors = []
+    for tree in trees:
+        with tempfile.TemporaryDirectory(prefix="roundtable-kb-") as tmp:
+            if not kbm.export_kb(repo.root, Path(tmp), tree=tree):
+                errors = [p for p in _kb_validate(repo) if p.level == "error"]
+                break
+            errors += [p for p in _kb_validate(repo, root=Path(tmp)) if p.level == "error"
+                       and p not in errors]
     if errors:
         for p in errors:
             print(f"{p.level}: {p.path}: {p.message}", file=sys.stderr)

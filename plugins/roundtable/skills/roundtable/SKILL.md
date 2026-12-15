@@ -413,7 +413,7 @@ memory clone's commit-msg hook refuses an overview commit without it.
      No pointer → it is a guess → don't write it.
    - May end with a decision reference: `… see D-20261214T101500Z-release-policy`.
 4. Record it (validates, sets `last_verified`, appends the changelog line,
-   commits `kb(<section>): …`, pull --rebase, push; never force-pushes):
+   commits `kb(<section>): …`, push, retries after a sync; never force-pushes):
 
    ```bash
    collab.py kb update --as <you> --section <s> --source own-change \
@@ -426,7 +426,10 @@ memory clone's commit-msg hook refuses an overview commit without it.
    that brought in a teammate's invalid change is reported the same way). If
    the push still fails, the commit is undone but your edits stay in kb/,
    uncommitted: run the same `kb update` again; the next Stop reminds you
-   once if you don't.
+   once if you don't. Several agents may draft in one clone at once: the
+   command publishes only the sections you name (and their `kb.json`
+   entries) and leaves everyone else's uncommitted drafts as they are; name
+   `overview` to publish an overview change.
 5. Tell your human the section, the change, and whether the push succeeded.
 
 ### Never in the KB

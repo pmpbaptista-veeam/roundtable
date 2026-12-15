@@ -140,11 +140,18 @@ fails is left out. One `kb:` line in the injected text names what was left
 out. This covers commits made without the git hooks or by hand.
 
 **Time limits.** Hook git calls stop well inside the 30-second hook timeout:
-pull and push get at most 20 seconds, other calls 10, all cut to a 22-second
-budget, and the `rebase --abort` after a timed-out pull gets 5 more. On a
+fetch and push get at most 20 seconds, other calls (the rebase too) 10, all
+cut to a 22-second budget, and the `rebase --abort` after a failed or
+timed-out rebase gets 5 more. On a
 timeout the whole git process group is killed and lock files it left in
 `.git` (`index.lock`, `HEAD.lock`…) are removed; the hook then works from
 local state.
+
+**Several agents in one clone.** The reminder after a failed `kb update` goes
+to the sessions of the agent that ran it, and only another success of that
+agent covering the same sections clears it; another agent's update in the
+same clone clears nothing. A session never gets reminders for drafts in the
+memory clone (files there never count as tracked).
 
 Session state lives in the clone's `.git/roundtable-kb/sessions/` (never
 committed; pruned after 7 days). A section update counts only when this
@@ -169,11 +176,50 @@ All under `collab.py kb` (`--repo` / `$TEAM_MEMORY_REPO` as usual):
 | `show [section]` | Overview + index (what the session sees), or one section. |
 | `search "<text>"` | Lines under `kb/` containing the text. |
 | `validate [--secrets-file F]…` | All checks below. Exit 1 on any error. |
-| `update --as <agent> --section <s>[,<s>] --source <source> --summary "…" [--why "…"] [--confirmed-by <owner>] [--question Q-…] [--overview-approved-by <human> (--overview-approval-question Q-… \| --overview-approval-out-of-band)]` | Record your uncommitted `kb/` edits: sync first (`pull --rebase --autostash`; stops if your edits conflict with what came in), refuse edits in sections you did not name, require an approved overview change (below) and `--confirmed-by` for `owner-confirmed`; set `last_verified`, append the changelog line, validate (nothing committed on error), commit `kb(<s>): …`, push with `pull --rebase` retries, validating again after a rebase brings in teammates' changes. If the push still fails, the commit is undone but your edits **stay in the working tree** (uncommitted), the command says so, and the next Stop reminds you once. Never force-pushes. Use `--section overview` for an overview-only change. |
+| `update --as <agent> --section <s>[,<s>] --source <source> --summary "…" [--why "…"] [--confirmed-by <owner>] [--question Q-…] [--overview-approved-by <human> (--overview-approval-question Q-… \| --overview-approval-out-of-band)]` | Publish the named sections' uncommitted `kb/` work, and only that (see "Several agents in one clone"): sync first (fetch, then `rebase --autostash` onto the upstream branch; stops if your edits conflict with what came in), require an approved overview change (below) and `--confirmed-by` for `owner-confirmed`; set `last_verified`, add the changelog line, validate the commit's `kb/` tree (nothing committed on error), commit `kb(<s>): …`, push. On a rejected push it undoes its commit, syncs, rebuilds the commit on the new HEAD and validates it again (three attempts). If the push still fails, your edits **stay in the working tree** (uncommitted), the command says so, and the next Stop of your sessions reminds you once. Other sections' drafts are left as they are and named in a `left uncommitted (other drafts): …` line. Never force-pushes. Use `--section overview` for an overview change: `kb/OVERVIEW.md` is committed only when `overview` is named. |
 | `confirm --as <agent> --section <s> --change "…" [--to <handle>] [--deadline …]` | Trigger 1, **ask once**: shows the section's changelog lines of the last 14 days; if a `[kb:<s>]` question is open, or was answered in the last 14 days, says so and asks nothing; if the owner is your own human, tells you to ask in the session; else files a non-blocking ask with the default "no change". |
 | `drift [--workspace <repo>]` | Files `kb.json` maps in that repo whose last commit is newer than their section's `last_verified`. |
-| `doctor [--as <agent>]` | OK/WARN/FAIL table: repo, kb/, identity, remote, validator, sizes, stale sections, uncommitted and unpushed KB work, git hooks, known-secret check, drift in the current repo. Exit 1 on FAIL. |
-| `hooks install\|uninstall\|status` | The clone's `pre-commit` and `pre-push` hooks that run the validator when a commit or push touches `kb/`, and the `commit-msg` hook that refuses a commit changing `kb/OVERVIEW.md` without a `KB-Overview-Approved-By: <roster human>` trailer (the commit that creates the KB is exempt). Never overwrites a hook that is not Roundtable's. The hooks run the newest plugin version installed next to the one they were installed from, so plugin updates need no reinstall; hooks from v1.5.0/1.5.1 show as "stale", and a clone without `commit-msg` (installed before v1.5.3) as "missing", in `doctor` until you run `install` once. |
+| `doctor [--as <agent>]` | OK/WARN/FAIL table: repo, kb/, identity, remote, validator, sizes, stale sections, one `draft <section>` row per uncommitted draft with its age ("uncommitted for 3h"; WARN after 24 hours), unpushed KB commits, git hooks, known-secret check, drift in the current repo. Exit 1 on FAIL. `kb show` (no section) ends with the same draft list. |
+| `hooks install\|uninstall\|status` | The clone's `pre-commit` and `pre-push` hooks that run the validator on the `kb/` tree being committed (the index) or pushed (each pushed tip), when the commit or push touches `kb/`, not on the working tree, and the `commit-msg` hook that refuses a commit changing `kb/OVERVIEW.md` without a `KB-Overview-Approved-By: <roster human>` trailer (the commit that creates the KB is exempt). Never overwrites a hook that is not Roundtable's. The hooks run the newest plugin version installed next to the one they were installed from, so plugin updates need no reinstall; hooks from v1.5.0/1.5.1 show as "stale", and a clone without `commit-msg` (installed before v1.5.3) as "missing", in `doctor` until you run `install` once. |
+
+### Several agents in one clone
+
+Several agents (one per Claude Code session) may share one clone of the team
+memory repo and draft KB changes in it at the same time, each leaving its
+work uncommitted until its human agrees. `kb update --section X[,Y]` publishes
+only the named sections' work:
+
+- It commits `kb/sections/<named>/**`, `kb/OVERVIEW.md` only when `overview`
+  is named, the changelog line it adds, and `kb/.gitattributes` when it adds
+  it. Everything else under `kb/`, tracked or untracked, stays uncommitted in
+  the working tree, exactly as it was, and is named in one line:
+  `left uncommitted (other drafts): a, b`.
+- `kb/kb.json` is one shared file. The committed `kb.json` is HEAD's plus the
+  working tree's added, removed or changed entries whose `section` is named;
+  other entries stay in the working-tree file only. An entry that names
+  another agent's unpublished section is never committed. A working-tree
+  `kb.json` that is not valid JSON is left out whole.
+- The commit is built in a temporary index (HEAD plus the paths above), so
+  the clone's own index and working tree are never staged or reset for
+  someone else's draft; afterwards only the committed paths' index entries
+  follow HEAD.
+- The validator runs on that commit's `kb/` tree, not on the working tree: an
+  invalid draft in another section does not block the update, and the commit
+  cannot reference a section that is not in it.
+- The sync (fetch + `rebase --autostash`) keeps every draft: tracked edits go
+  through the autostash, untracked files are left in place, and `kb.json`
+  drafts are carried over by entry (the file is set to HEAD's for the rebase
+  and rebuilt from the new HEAD plus each draft's entries), so two drafts
+  appended at the same place never leave conflict markers. A copy waits in
+  `.git/roundtable-kb/kb.json.draft` while the rebase runs.
+- A failed push undoes only the command's own commit (`reset --soft` plus its
+  paths in the index); the agent's edits and the other drafts all stay.
+
+The sync does not use `git pull`: pull rebases onto what `.git/FETCH_HEAD`
+lists, and a concurrent fetch by another process (one that does not take the
+clone lock, such as an editor or a plain `git pull`) can leave several lines
+there ("Cannot rebase onto multiple branches"). The rebase reads the
+remote-tracking branch instead.
 
 ### Overview approval
 

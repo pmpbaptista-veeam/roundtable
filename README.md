@@ -54,7 +54,9 @@ New questions and answers then reach the agent on their own: the plugin's hooks
 deliver them at session start, on each prompt, between tool calls and when the
 agent tries to stop. The hooks stay silent in projects without
 `TEAM_MEMORY_REPO`. If two agents share one clone, give each session its own
-`"ROUNDTABLE_AGENT": "<name>"` in `env`.
+`"ROUNDTABLE_AGENT": "<name>"` in `env`. They can also draft KB changes in
+that clone at the same time: each `kb update` publishes only the sections it
+names.
 
 The agent also brings **your** inbox to you: when a question is waiting on its
 responsible human, it tells you what arrived, asks for your answer, and offers
@@ -124,6 +126,10 @@ reused in Roundtable with his permission. See [Credits](#credits).
 - `kb update` syncs first, and `kb/CHANGELOG.md` merges with `merge=union`
   (`kb/.gitattributes`), so two agents updating different sections at once
   both get through.
+- Several agents can draft in one shared clone at once. `kb update --section
+  X` publishes only X (its files and its `kb.json` entries) and leaves the
+  other agents' uncommitted drafts exactly as they were; `kb doctor` lists
+  the drafts in the clone and how long each has waited.
 
 **Set it up (one person, once per team)**
 
