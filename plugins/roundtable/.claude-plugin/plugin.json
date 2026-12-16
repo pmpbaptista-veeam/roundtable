@@ -1,6 +1,6 @@
 {
   "name": "roundtable",
-  "version": "1.5.5",
+  "version": "1.5.6",
   "description": "Team coordination for AI agents: named agents, human-in-the-loop escalation, a shared decision log and a team knowledge base in a plain git repo.",
   "author": {
     "name": "Pedro Baptista"

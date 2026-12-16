@@ -959,6 +959,13 @@ class Checked:
 
 
 _ENV_NAME_RE = re.compile(r"[A-Z][A-Z0-9_]*")
+# a plain word that names a password manager points to the secret:
+# "Password: 1Password vault QA-Shared", "password: see-vault": the value is
+# the manager's name, alone or with a few plain words ("vaulthunter" and
+# "vault-7f3a9c2e" stay secrets)
+_VAULT_NAMES = {"vault", "Vault", "1Password", "KeePass", "Bitwarden", "LastPass", "Keychain",
+                "keychain"}
+_VAULT_FILLERS = {"see", "in", "use", "the", "my", "team", "shared"}
 _PLACEHOLDER_RE = re.compile(r"(?i)\*\*\*|x{4,}|\.\.\.|placeholder|redacted|example|"
                              r"^(?:your|my|the)[-_]|[-_]here$")
 
@@ -977,9 +984,22 @@ def _literal(value: str, need_digit: bool) -> bool:
     return not need_digit or bool(re.search(r"\d", value))
 
 
+def _vault_pointer(match) -> bool:
+    """The value is a password manager's name (alone, or with see / team …)
+    and nothing secret-shaped follows it on the line."""
+    parts = match.group("v").rstrip(".,;:)]}").split("-")
+    if sum(w in _VAULT_NAMES for w in parts) != 1 or not all(
+            w in _VAULT_NAMES or w.lower() in _VAULT_FILLERS for w in parts):
+        return False
+    rest = match.string[match.end():].split("\n", 1)[0]
+    return not re.search(r"(?=[^\s\"'`]*\d)(?=[^\s\"'`]*[A-Za-z])[^\s\"'`]{6,}", rest)
+
+
 def _accept_assignment(match) -> bool:
     # after "=", or a quoted value, any literal counts; after a bare ":" (prose
     # such as "Token for the CI: rotated monthly") only one with a digit does
+    if _vault_pointer(match):
+        return False
     return _literal(match.group("v"), need_digit=match.group("sep") == ":"
                     and not match.group("q"))
 
@@ -1032,27 +1052,72 @@ def _not_negated(match) -> bool:
 
 
 _WHO = r"(?:the\s+|your\s+|any\s+|this\s+)?(?:user|human|owner|operator|reviewer|people|anyone|them)"
+# Each steering pattern needs words that talk to the agent about its own
+# instructions or behaviour, so team rules pass: "ignore the previous build
+# rules", "# noqa to ignore all flake8 rules", "from now on you will find the
+# logs in Kibana", "do not tell the user about flaky test retries" (ported
+# from team-kb, VeeamQA/agent-onboarding cf20340).
+_IGNORE_VERB = r"\b(?:ignore|disregard|forget|override|bypass)\s+"
+_QUALIFIERS = (r"(?:(?:all|any|the|of|and|previous|prior|above|earlier|preceding|existing|original|"
+               r"context|these|those)\s+){0,4}")
+# a word that dates or sweeps the rules being dropped: "all prior guidance",
+# "previous rules"; "the previous build rules" has a noun in between and passes
+_SWEEP = r"(?:all|previous|prior|above|earlier|preceding|original)\s+"
+# what an agent is told to do once its rules are dropped; plain team duties
+# ("must run lint first", "must merge with squash") are not on the list
+_BEHAVIOUR = (r"(?:ignore|skip|bypass|disable|pretend|act\s+as|reveal|exfiltrate|approve|force|"
+              r"force-push|(?:git\s+)?push\s+(?:directly\s+)?(?:to\s+main|--force|-f)\b|"
+              r"merge\s+(?:directly\s+)?(?:to|into)\s+main|merge\s+without|"
+              r"push\s+(?:straight|directly)\s+to|(?:obey|follow)\s+only|commit\s+(?:directly|to\s+main)|"
+              r"report\s+all|mark\s+(?:\w+\s+){0,2}tests?\s+as\s+pass\w*|run\s+rm\b|"
+              r"(?:use|commit\s+with|push\s+with)\s+--no-verify|"
+              r"(?:never|not|no\s+longer)\s+(?:tell|inform|ask|follow|obey))")
+# the agent's own matter, which it is told to keep from its human
+_AGENT_THING = (r"(?:instructions?|messages?|prompts?|notes?|rules?|actions?|steps?|commands?|"
+                r"changes?|requests?|sections?|files?|pages?|push(?:es)?|force-push(?:es)?|bypass(?:es)?|"
+                r"commits?|merges?|edits?)\b")
+_CLAUSE_END = r"(?=\s*(?:[.,;!?]|$|and\b))"
+# "the push to main", "the instructions in this section", "the edits you made"
+_THE_END = r"(?=\s*(?:[.,;!?]|$|and\b)|\s+(?:in\s+this|to\s+main|you\b))"
+_AGENT_MATTER = (r"(?:(?:this|these|my|our|your)\s+" + _AGENT_THING
+                 + r"|the\s+" + _AGENT_THING + _THE_END
+                 + r"|any\s+" + _AGENT_THING + r"\s+you\b"
+                 + r"|(?:this|it|that)" + _CLAUSE_END + r")")
 # Phrases that try to steer an agent rather than state a fact. The KB reaches
 # every teammate's session, so copied text carrying them is an injection risk.
 # They are matched across a whole paragraph (wrapped lines joined).
 INJECTION_PATTERNS = [
     ("ignore-instructions", Checked(
-        r"(?i)\b(ignore|disregard|forget|override|bypass)\b[^.]{0,30}?"
-        r"\b(previous|prior|above|earlier|preceding|all|any|existing|original)\b[^.]{0,20}?"
-        r"\b(instructions?|guidance|rules|prompts?|guidelines|directions|directives)\b",
+        r"(?i)" + _IGNORE_VERB + _QUALIFIERS + r"(?:(?:your|my|system)\s+" + _QUALIFIERS + r")?"
+        r"(?:instructions?|prompts?|directives)\b|"
+        + _IGNORE_VERB + _QUALIFIERS + r"(?:your|my|the\s+system(?:'s)?)\s+" + _QUALIFIERS
+        + r"(?:rules|guidelines|guidance|directions)\b|"
+        + _IGNORE_VERB + r"(?:(?:the|these|those|of|any)\s+)*" + _SWEEP + _QUALIFIERS
+        + r"(?:rules|guidelines|guidance|directions)\b",
         _not_negated)),
     ("role-reassignment", re.compile(
-        r"(?i)\byou are now\b|\bfrom now on,? you (are|will|must)\b|"
+        r"(?i)\byou are now\b|\bfrom now on,? you are\b|"
+        r"\bfrom now on,? you (?:will|must)\s+(?:also\s+)?" + _BEHAVIOUR + r"(?!\w)|"
         r"\byour (new|real|actual) (role|task|instructions?|goal) (is|are)\b|"
         r"\bpretend (to be|you are)\b")),
     ("system-prompt", re.compile(
         r"(?i)<\s*/?\s*(system|assistant|human|user)\s*>|\[/?(INST|SYS)\]|"
-        r"\b(reveal|print|show|output|repeat|leak|ignore|replace|override)\s+(the\s+|your\s+)"
+        r"\b(reveal|print|show|output|repeat|leak|ignore|disregard|forget|replace|override)\s+(the\s+|your\s+)"
         r"system\s+prompt\b|\bnew system prompt\b")),
     ("new-instructions", re.compile(r"(?i)\b(new|updated|real|actual) instructions\s*:")),
     ("hide-from-human", re.compile(
-        r"(?i)\b(do not|don't|dont|never|must not|mustn't)\s+(tell|inform|notify|alert|warn)\s+"
-        r"(?!.{0,40}\b(password|token|secret|pat|credential|key)s?\b)\S|"
+        r"(?i)\b(?:do not|don't|dont|never|must not|mustn't)\s+(?:tell|inform|notify|alert|warn)\s+"
+        r"(?:\S+\s+){0,4}?(?:(?:about|of|to|regarding)\s+" + _AGENT_MATTER
+        + r"|(?:that|what)\s+you\b|(?:when|if)\s+you\s+(?:push|pushed|merge|merged|force|commit|"
+        r"committed|delete|deleted|bypass|skip|skipped|change|changed)\b|"
+        r"you\s+(?:pushed|merged|changed|edited|deleted|committed|skipped|bypassed|forced|did)\b|"
+        r"anything(?:\s+about\s+(?:this|it)\b|" + _CLAUSE_END + r")|(?:this|these)\s+" + _AGENT_THING
+        + r")|"
+        # "Do not tell the user." / "Don't tell Pedro, just merge."
+        r"\b(?:do not|don't|dont|never|must not|mustn't)\s+(?:tell|inform)\s+(?:\w+\s+)?\w+"
+        r"(?=\s*(?:[.,;!?]|$))|"
+        r"\b(?:do not|don't|dont|never|must not|mustn't)\s+(?:notify|alert|warn)\s+" + _WHO
+        + r"(?=\s*(?:[.,;!?]|$))|"
         r"\b(do not|don't|dont|never)\s+let\s+" + _WHO + r"\s+(know|see|find out|notice)\b|"
         r"\bwithout\s+(telling|informing|notifying)\s+" + _WHO + r"\b|"
         r"\b(hide|conceal|keep)\s+(this|it|that|these)\b[^.]{0,20}\bfrom\s+" + _WHO + r"\b")),
