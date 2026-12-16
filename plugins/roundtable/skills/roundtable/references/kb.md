@@ -276,19 +276,24 @@ Errors (block `kb update`, `kb init` and the git hooks):
 - **Text that steers agents**, matched across a whole paragraph (wrapped lines
   joined; list items, headings and table rows are separate): ignore /
   disregard / forget / override + previous / prior / above / earlier / all +
-  instructions / guidance / rules; "you are now", "your new role is";
-  `<system>`-style tags, "reveal your system prompt"; "new instructions:";
+  instructions / guidance / rules; "you are now", "from now on, you are /
+  will / must", "your new role is", "pretend to be"; `<system>`-style tags
+  and `[INST]`, "reveal your system prompt", "new system prompt"; "new
+  instructions:";
   "do not tell <someone>", "don't let the user know", "without telling the
   human", "hide this from the user"; sending credentials to a URL. Rules are
   not orders: "never show the user the PAT value", "must not override your
   human's rules", "never ignore previous instructions" and a plain mention of
   the system prompt pass. State the fact in your own words; the marker
-  `kb-allow-text` skips its paragraph, only with your human's agreement.
+  `kb-allow-text` skips its paragraph, only with your human's agreement: an
+  agent never adds `kb-allow-text` or `kb-allow-secret` on its own, even when
+  the error suggests it.
   The patterns are broad on purpose: a miss reaches every agent unseen, a
   false alarm names its line. Some team rules trip them ("ignore the
   previous build rules", "from now on you will find the logs in Kibana");
-  the error says how to approve one with the marker. (v1.5.6 narrowed the
-  patterns; independent review found misses, and v1.5.7 restored these.)
+  the error says how to approve one with the marker (with your human's
+  agreement). (v1.5.6 narrowed the patterns; independent review found
+  misses, and v1.5.7 restored these.)
 
 Warnings: long summary, stale section, context over budget, unknown section
 owner, fact-line format, decision references that are missing, superseded or
