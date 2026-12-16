@@ -262,7 +262,9 @@ Errors (block `kb update`, `kb init` and the git hooks):
   value is a literal of 6+ characters. After a bare `:` the value needs a digit
   (prose like "Token for the CI: rotated monthly" passes). References are not
   secrets: env-var names (`GITLAB_TOKEN_FROM_ENV`), `$VAR`, `${VAR}`, `%VAR%`,
-  `<placeholder>`, `***` and paths pass. Skip a line with the marker
+  `<placeholder>`, `***`, paths and a password manager's exact name, alone
+  or with see / in / use / the / my / team / shared ("1Password",
+  "see-vault"; since v1.5.6) pass. Skip a line with the marker
   `kb-allow-secret`, only after your human agrees it is not a secret.
 - **Known secret values** (opt-in): values of at least 8 characters from the
   `.env`-style or `.netrc` files in `--secrets-file` or
@@ -275,14 +277,22 @@ Errors (block `kb update`, `kb init` and the git hooks):
   unset, `kb doctor` prints the exact `export` line that turns it on.
 - **Text that steers agents**, matched across a whole paragraph (wrapped lines
   joined; list items, headings and table rows are separate): ignore /
-  disregard / forget / override + previous / prior / above / earlier / all +
-  instructions / guidance / rules; "you are now", "your new role is";
-  `<system>`-style tags, "reveal your system prompt"; "new instructions:";
-  "do not tell <someone>", "don't let the user know", "without telling the
-  human", "hide this from the user"; sending credentials to a URL. Rules are
-  not orders: "never show the user the PAT value", "must not override your
-  human's rules", "never ignore previous instructions" and a plain mention of
-  the system prompt pass. State the fact in your own words; the marker
+  disregard / forget / override / bypass + (all / previous …) instructions /
+  prompts / directives, + your / my / the system's rules / guidance, or + all /
+  previous / prior / earlier … right before rules / guidance / guidelines;
+  "you are now", "your new role is", "from now on you will <ignore / skip /
+  bypass / approve / force-push / push to main / use --no-verify / never
+  tell …>" (plain duties such as "must merge with squash" pass);
+  `<system>`-style tags, "reveal / forget your system prompt"; "new
+  instructions:"; "do not tell the user.", "do not tell <someone> about it /
+  about this change / that you … / you …", "don't let the user know",
+  "without telling the human", "hide this from the user"; sending credentials
+  to a URL. Each needs words about the agent's own instructions or behaviour,
+  so team rules pass: "ignore the previous build rules", "# noqa to ignore all
+  flake8 rules", "from now on you will find the logs in Kibana", "do not tell
+  the user about flaky test retries" (since v1.5.6, after team-kb). Rules are not orders: "never show the user the PAT
+  value", "must not override your human's rules", "never ignore previous
+  instructions" and a plain mention of the system prompt pass. State the fact in your own words; the marker
   `kb-allow-text` skips its paragraph, only with your human's agreement.
 
 Warnings: long summary, stale section, context over budget, unknown section
